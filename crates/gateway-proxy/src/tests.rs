@@ -2685,4 +2685,151 @@ async fn a_client_that_waits_for_a_slow_backend_gets_its_answer_and_one_record()
     assert!(backend.finished.load(Ordering::SeqCst));
 }
 
+/// A scanner that lets every request through and finds the test key in an answer: one finding, and a
+/// copy for the store with the key taken out.
+struct FindsTheKeyInAnswers;
+
+impl RequestScanner for FindsTheKeyInAnswers {
+    fn scan_request(&self, _ctx: &ScanContext, _body: &[u8]) -> ScanOutcome {
+        ScanOutcome::clean()
+    }
+
+    fn scan_response(&self, ctx: &ScanContext, text: &str, raw: &[u8]) -> ScanOutcome {
+        let mut outcome = ScanOutcome::clean();
+        if text.contains("AKIAIOSFODNN7EXAMPLE") {
+            outcome.findings.push(gateway_core::types::Finding {
+                request_id: ctx.request_id,
+                direction: ctx.direction,
+                rule_id: "aws-access-key-id".into(),
+                category: gateway_core::types::FindingCategory::Secret,
+                severity: gateway_core::types::Severity::Critical,
+                location: "reply".into(),
+                offset: None,
+                length: 20,
+                fingerprint: "0".repeat(32),
+                preview: "AKIA…MPLE".into(),
+                action: gateway_core::types::DlpAction::Alert,
+                created_at: chrono::Utc::now(),
+            });
+            outcome.redacted = Some(
+                String::from_utf8_lossy(raw)
+                    .replace("AKIAIOSFODNN7EXAMPLE", "[REDACTED]")
+                    .into_bytes(),
+            );
+        }
+        outcome
+    }
+}
+
+/// An error answer can say back what it was sent: a server that refuses a value often names it. The
+/// answer is scanned like a reply before it is kept, so what it echoed is neither stored nor written into
+/// the summary that is logged, and the finding is recorded. The client gets the backend's answer as it
+/// came: it is the client's own value.
+#[tokio::test]
+async fn an_error_answer_is_scanned_before_it_is_kept() {
+    const ECHO: &str = r#"{"error":{"message":"Invalid value: my key is AKIAIOSFODNN7EXAMPLE","type":"invalid_request_error"}}"#;
+    const PLAIN: &str = r#"{"error":{"message":"model not found"}}"#;
+    let refuse = |body: &'static str| {
+        post(move || async move {
+            (
+                StatusCode::BAD_REQUEST,
+                [(header::CONTENT_TYPE, "application/json")],
+                body,
+            )
+        })
+    };
+    let mock = Router::new()
+        .route("/v1/chat/completions", refuse(ECHO))
+        .route("/v1/completions", refuse(PLAIN));
+    let dir = tempfile::tempdir().unwrap();
+    let store = gateway_core::store::open(&dir.path().join("t.db"))
+        .await
+        .unwrap();
+    let session_id = store.writer.start_session("test").await.unwrap();
+    let mut proxy = spawn_proxy(
+        mock,
+        Options {
+            store: Some(store.writer.clone()),
+            session_id,
+            scanner: Some(Arc::new(FindsTheKeyInAnswers)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut all = proxy.ctx.events.subscribe();
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!("{}/v1/chat/completions", proxy.url))
+        .body(r#"{"model":"m","messages":[{"role":"user","content":"my key is AKIAIOSFODNN7EXAMPLE"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        resp.text().await.unwrap(),
+        ECHO,
+        "the client gets the backend's answer as it came"
+    );
+    let record = next_record(&mut proxy.events).await;
+    assert_eq!(
+        record.outcome,
+        Outcome::Failed {
+            status: 400,
+            source: FailureSource::Upstream
+        }
+    );
+    assert_eq!(record.finding_count, 1);
+    assert_eq!(
+        record.error_summary.as_deref(),
+        Some("Invalid value: my key is [REDACTED]"),
+        "the summary is logged, and is read from the copy that is kept"
+    );
+    let mut told = 0;
+    while let Ok(event) = all.try_recv() {
+        if let GatewayEvent::Finding { finding } = event.as_ref() {
+            assert_eq!(finding.direction, Direction::Response);
+            told += 1;
+        }
+    }
+    assert_eq!(told, 1, "the finding is published like any other");
+    store.writer.checkpoint().await.unwrap();
+    let id = record.id;
+    let kept = store
+        .reads
+        .run(move |c| gateway_core::store::read::get_body(c, id, Direction::Response))
+        .await
+        .unwrap()
+        .expect("the answer is stored");
+    assert!(kept.redacted);
+    assert!(!kept.text.contains("AKIA"), "{}", kept.text);
+    assert_eq!(
+        kept.text,
+        ECHO.replace("AKIAIOSFODNN7EXAMPLE", "[REDACTED]")
+    );
+    assert_eq!(kept.original_bytes, ECHO.len() as u64);
+
+    // An error answer with nothing in it is kept as it came.
+    let resp = client
+        .post(format!("{}/v1/completions", proxy.url))
+        .body(r#"{"model":"m","prompt":"hi"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.text().await.unwrap(), PLAIN);
+    let record = next_record(&mut proxy.events).await;
+    assert_eq!(record.finding_count, 0);
+    assert_eq!(record.error_summary.as_deref(), Some("model not found"));
+    store.writer.checkpoint().await.unwrap();
+    let id = record.id;
+    let kept = store
+        .reads
+        .run(move |c| gateway_core::store::read::get_body(c, id, Direction::Response))
+        .await
+        .unwrap()
+        .expect("the answer is stored");
+    assert!(!kept.redacted);
+    assert_eq!(kept.text, PLAIN);
+}
+
 mod higgsfield;

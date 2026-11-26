@@ -146,11 +146,13 @@ the model from the path. Its other calls with a body (upload slots, estimates, t
 `cloud_passthrough` one included, and on none of Higgsfield's (`higgsfield::answers_are_scanned`, asked in
 `Finisher::finish`). They are job metadata, never a model's output, and they carry storage addresses: an
 upload slot's `upload_url` is a presigned URL, whose query names the storage's access key id and, under a
-temporary key, a session token. The `aws-access-key-id` and `generic-secret-assignment` rules report
-those on every upload, which was seen on the debug binary with an S3-style URL from a stand-in (the
-reference shows the URL only as a placeholder, beside an `x-amz-tagging` upload header). A status read
-never went to the scan (`job_exchange` runs no parser), so the final answer that `update_job` stores is as
-it came too. Bodies bound for Higgsfield are scanned like any provider's.
+temporary key, a session token. The `aws-access-key-id` and `generic-secret-assignment` rules report those
+on every upload, which was seen on the debug binary with an S3-style URL from a stand-in (the reference
+shows the URL only as a placeholder, beside an `x-amz-tagging` upload header). A status read never went to
+the scan (`job_exchange` runs no parser), so the final answer that `update_job` stores is as it came too.
+Bodies bound for Higgsfield are scanned like any provider's, and so is a refusal from it: an error answer
+(any non-2xx, any backend) goes through the response scan before it is kept (`scan_error_answer`), because
+it can say back what it was sent, and a validation error of Higgsfield's carries the refused `input`.
 
 **The receipt.** A submission is answered at once with `{"status": "queued", "request_id", "status_url",
 "cancel_url"}`. The parser keeps the status as the stop reason and the request id as the record's
@@ -245,9 +247,12 @@ Policy resolution (`policy.rs`): the rule's default → `[dlp] default_action` /
 `[dlp.cloud] request_action` (or `pii_action` for PII rules). Cloud only tightens. `redact` is the rule's
 default or its override, and off entirely when `redact_stored_copies = false`.
 
-The proxy sees the engine through `gateway_proxy::scan::RequestScanner` (`crates/local-ai-gateway/src/dlp.rs`
-adapts it). A block answers 403 with a body shaped for the request's API family and `x-gateway-blocked: dlp`,
-records `Outcome::Blocked` with the redacted body and findings, and never contacts the upstream.
+The proxy sees the engine through `gateway_proxy::scan::RequestScanner`
+(`crates/local-ai-gateway/src/dlp.rs` adapts it). A block answers 403 with a body shaped for the request's
+API family and `x-gateway-blocked: dlp`, records `Outcome::Blocked` with the redacted body and findings,
+and never contacts the upstream. The response side is asked twice over: for the reply text when a 2xx
+answer ends (`Finisher::finish`), and for an error answer whole before it is kept (`scan_error_answer`),
+since a refusal can say back what it was sent; the summary that is logged is read from the redacted copy.
 
 ## Alerts
 
@@ -323,15 +328,16 @@ fingerprint in the Settings tab. Clients trust the CA; the leaf is not meant to 
   to; a request whose headers belong to another provider is refused; a cloud provider's redirect is never
   followed.
 - No request or response body, header value or access token is ever written to the log. Bodies reach only
-  the SQLite capture store: request bodies and reply text DLP-redacted, an upstream's error answer and
-  Higgsfield's answers as they came (neither is scanned). `x-goog-api-key`, `hf-api-key` and `hf-secret`
-  join the redacted headers; credential query parameters are redacted in the stored query and in logged
-  URLs. An error summary is a line of the backend's own message and is logged, so it never takes a value
-  that can echo the request: of Higgsfield's `detail` it keeps the `msg` of a validation item and the
-  field's name when that is a plain word (for a parameter the API does not know, the name is the client's
-  spelling), never the item's `input`. It is one line, and so is the feed line it is written into: control
-  characters and line breaks become spaces (`rejection::one_line`), whichever of the record's texts they
-  came in.
+  the SQLite capture store: request bodies, reply text and error answers DLP-redacted, and what Higgsfield
+  answers to a request it accepted as it came (it is not scanned). `x-goog-api-key`, `hf-api-key` and
+  `hf-secret` join the redacted headers; credential query parameters are redacted in the stored query and
+  in logged URLs. An error summary is a line of the backend's own message and is logged, so it is read
+  from the copy of the answer that is kept, redacted where the scan found something, and it never takes a
+  value that can echo the request: of Higgsfield's `detail` it keeps the `msg` of a validation item and
+  the field's name when that is a plain word (for a parameter the API does not know, the name is the
+  client's spelling), never the item's `input`. It is one line, and so is the feed line it is written
+  into: control characters and line breaks become spaces (`rejection::one_line`), whichever of the
+  record's texts they came in.
 - A finding never carries the matched value: fingerprint and masked preview only. Nothing typed into the
   test box is stored or logged.
 - Unknown `config.toml` keys are errors. Validation errors stop startup and refuse a reload; warnings are logged.
@@ -424,12 +430,9 @@ left out of the response scan on the reading that it is an S3 URL).
   behind (`Waiting`), so a handler that is dropped because the gateway is shutting down is recorded under
   the same words when that task still gets to run. The few awaits a handler makes that are not waits for
   the backend (handing a record to the store) are not covered.
-- An upstream's error answer (any non-2xx) is stored as it came and is not scanned. One that echoes the
-  request puts back in the store what redaction took out of the request's own copy: FastAPI's validation
-  items, which Higgsfield's 422 is a list of by its reference, carry the offending `input`. It takes a
-  policy that let the request through (`record` or `alert`); a blocked request never reaches the upstream.
-- Response-side DLP is a single scan of the reassembled text at the end; findings mid-stream and stopping a
-  stream on a finding are not implemented.
+- Response-side DLP is a single scan of the reassembled text at the end; findings mid-stream and stopping
+  a stream on a finding are not implemented. An error frame inside a 2xx stream is not reply text: its
+  message is kept as the record's summary and the frame is stored as it came.
 - `backends.<name>.capture_bodies`, `record_passthrough`, `rewrite_include_usage`, `rewrite_job_urls` and
   `estimate_cost` live in the listener and need a restart; the Settings tab reports them under
   `backends.<name>`.

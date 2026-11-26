@@ -1807,3 +1807,49 @@ async fn a_submission_abandoned_before_higgsfield_answers_is_the_clients_abort_a
     );
     assert!(!backend.finished.load(Ordering::SeqCst));
 }
+
+/// A refusal is another matter than an answer. Higgsfield's refusal of a parameter carries the value it
+/// refused, which is the client's text, so an error answer of its goes to the scan like any backend's;
+/// only what it answers to a request it accepted is left out.
+#[tokio::test]
+async fn a_refusal_from_higgsfield_is_scanned_though_its_answers_are_not() {
+    let watching = Arc::new(Watching::default());
+    let mut fx = unified(Options {
+        scanner: Some(watching.clone()),
+        ..unpriced()
+    })
+    .await;
+    let refusal = json!({"detail": [{
+        "type": "string_too_long",
+        "loc": ["body", "prompt"],
+        "msg": "String should have at most 800 characters",
+        "input": "a long prompt that the client sent",
+    }]});
+    fx.higgsfield
+        .answer_next(StatusCode::UNPROCESSABLE_ENTITY, refusal.clone());
+    let resp = fx
+        .post(
+            "/higgsfield/z-image/turbo",
+            r#"{"prompt":"a long prompt that the client sent"}"#,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body, refusal, "the client gets Higgsfield's answer");
+    let record = next_record(&mut fx.proxy.events).await;
+    assert_eq!(
+        record.error_summary.as_deref(),
+        Some("prompt: String should have at most 800 characters")
+    );
+    assert_eq!(
+        *watching.answers.lock().unwrap(),
+        [(Backend::Higgsfield, refusal.to_string())],
+        "the refusal was scanned"
+    );
+
+    // The receipt of a request it accepts is still not.
+    let _ = fx.submit().await;
+    assert_eq!(watching.answers.lock().unwrap().len(), 1);
+}

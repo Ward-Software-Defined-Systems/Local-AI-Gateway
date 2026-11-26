@@ -866,8 +866,16 @@ async fn inference(st: ProxyState, mut meta: RequestMeta, req: Request) -> Respo
     if !status.is_success() {
         // Still waited for under `waiting`: the rest of an error answer is read here, in the handler.
         let error_body = collect_capped(upstream.bytes_stream(), ERROR_BODY_CAP).await;
-        let (stored_request, findings) = waiting.answered();
-        let summary = rejection::error_summary(&error_body);
+        let (stored_request, mut findings) = waiting.answered();
+        // An error answer can say back what it was sent: a server that refuses a value often names it.
+        // It is scanned like a reply before it is kept, so that the answer does not put back in the
+        // store, or in the summary that is logged, what was taken out of the request's own copy. The
+        // client is sent the answer as it came. This holds for Higgsfield too: it is its answers to
+        // requests it accepted that are left out of the scan, and a refusal is not one of those.
+        let error_scan = scan_error_answer(&st, &meta, &error_body);
+        findings.extend(error_scan.findings);
+        let kept = error_scan.redacted.as_deref().unwrap_or(&error_body);
+        let summary = rejection::error_summary(kept);
         // LM Studio refuses an oversized prompt with 400 on its chat and completion routes and 500 on
         // /v1/messages and /v1/responses; the message decides, not the status.
         let overflow = (meta.backend == Backend::LmStudio)
@@ -893,11 +901,11 @@ async fn inference(st: ProxyState, mut meta: RequestMeta, req: Request) -> Respo
             direction: Direction::Response,
             content_type: content_type.clone(),
             original_bytes: error_body.len() as u64,
-            stored_bytes: error_body.len() as u64,
+            stored_bytes: kept.len() as u64,
             truncated: false,
-            redacted: false,
-            is_text: std::str::from_utf8(&error_body).is_ok(),
-            text: String::from_utf8_lossy(&error_body).into_owned(),
+            redacted: error_scan.redacted.is_some(),
+            is_text: std::str::from_utf8(kept).is_ok(),
+            text: String::from_utf8_lossy(kept).into_owned(),
         });
         let response = build_response(&meta, status, &resp_headers, Body::from(error_body));
         finish_failed(
@@ -983,6 +991,25 @@ async fn inference(st: ProxyState, mut meta: RequestMeta, req: Request) -> Respo
         ),
     };
     build_response(&meta, status, &resp_headers, body)
+}
+
+/// The response scan of an error answer: its text as it came, and the copy to keep when something was
+/// found in it. An empty answer has nothing to scan.
+fn scan_error_answer(st: &ProxyState, meta: &RequestMeta, body: &[u8]) -> ScanOutcome {
+    if body.is_empty() {
+        return ScanOutcome::clean();
+    }
+    let ctx = ScanContext {
+        request_id: meta.id,
+        backend: meta.backend,
+        api_format: meta.api_format,
+        model: meta.model_requested.clone(),
+        is_cloud: meta.is_cloud,
+        direction: Direction::Response,
+    };
+    st.ctx
+        .scanner()
+        .scan_response(&ctx, &String::from_utf8_lossy(body), body)
 }
 
 /// Reads at most `cap` bytes of a body and drops the rest.

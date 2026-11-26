@@ -744,14 +744,18 @@ fn word(value: &str, max: usize) -> Option<String> {
     plain.then(|| value.to_string())
 }
 
-/// Whether an answer from `backend` is given to the response scan. Higgsfield's are not. That scan is for
-/// what a model wrote, and nothing this API answers is that: a receipt, a status, a price, an upload slot.
-/// What its answers do carry is addresses in its storage, and a signed address names the key it was signed
-/// with. An upload slot's `upload_url` is a presigned URL (the reference shows an `x-amz-tagging` header
-/// to send with it), so its query holds the storage's access key id, and a session token when that key is
-/// a temporary one. To the scan those are a leaked AWS key, found again each time a client asks where to
-/// put a reference image. Everything sent to the API is scanned as for any provider; this is about its
-/// answers alone.
+/// Whether an answer from `backend` to a request it accepted is given to the response scan. Higgsfield's
+/// are not. That scan is for what a model wrote, and nothing this API answers is that: a receipt, a
+/// status, a price, an upload slot. What its answers do carry is addresses in its storage, and a signed
+/// address names the key it was signed with. An upload slot's `upload_url` is a presigned URL (the
+/// reference shows an `x-amz-tagging` header to send with it), so its query holds the storage's access
+/// key id, and a session token when that key is a temporary one. To the scan those are a leaked AWS key,
+/// found again each time a client asks where to put a reference image.
+///
+/// This is about the answers alone, and about those that are not refusals. Everything sent to the API is
+/// scanned as for any provider, and so is an error answer of its (`pipeline::scan_error_answer`): a
+/// refusal of a parameter carries the value it refused, which is the client's text and no storage
+/// address.
 pub fn answers_are_scanned(backend: Backend) -> bool {
     backend != Backend::Higgsfield
 }
