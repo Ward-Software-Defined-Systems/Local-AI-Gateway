@@ -575,13 +575,31 @@ fn record_exchange(
 }
 
 /// The address to move an answer's job URLs to, when this answer is to be rewritten: a Higgsfield target
-/// with the switch on, a client address that could be read from the request, and a body in the clear.
+/// with the switch on, a client address that could be read from the request, and a body that can hold
+/// the URLs (`is_json_in_the_clear`).
 pub fn rewrite_target<'a>(meta: &'a RequestMeta, response_headers: &HeaderMap) -> Option<&'a str> {
     (meta.backend == Backend::Higgsfield
         && meta.flags.rewrite_job_urls
-        && !is_encoded(response_headers))
+        && is_json_in_the_clear(response_headers))
     .then_some(meta.client_base.as_deref())
     .flatten()
+}
+
+/// Whether an answer is one to read whole for its job URLs: not compressed, and JSON by its content type
+/// (or of no stated type). To be rewritten an answer is held until it has all arrived, which is nothing
+/// for a receipt of a few hundred bytes and would stall an answer that streams. One that says it is
+/// something else has no `status_url` to move, and goes to the client as it comes.
+fn is_json_in_the_clear(response_headers: &HeaderMap) -> bool {
+    let json = match response_headers.get(header::CONTENT_TYPE) {
+        // The media type itself: `application/x-ndjson` has "json" in its name and is a stream.
+        Some(kind) => kind.to_str().is_ok_and(|kind| {
+            let media = kind.split(';').next().unwrap_or("").trim();
+            media.eq_ignore_ascii_case("application/json")
+                || media.to_ascii_lowercase().ends_with("+json")
+        }),
+        None => true,
+    };
+    json && !is_encoded(response_headers)
 }
 
 /// The answer's body is compressed. The gateway asks a provider for none and decompresses none, so such
@@ -810,6 +828,46 @@ mod tests {
         end.await.unwrap();
         cost.await.unwrap();
         assert_eq!(*told.lock().unwrap(), ["the job's end", "the cost"]);
+    }
+
+    /// An answer is held and read whole only when it can be a receipt: JSON, and not compressed. Anything
+    /// else, a stream above all, goes to the client as it comes.
+    #[test]
+    fn only_a_json_answer_in_the_clear_is_read_for_its_job_urls() {
+        let headers = |pairs: &[(&str, &str)]| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in pairs {
+                headers.insert(
+                    HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                    HeaderValue::from_str(value).unwrap(),
+                );
+            }
+            headers
+        };
+        for readable in [
+            headers(&[("content-type", "application/json")]),
+            headers(&[("content-type", "Application/JSON; charset=utf-8")]),
+            headers(&[("content-type", "application/problem+json")]),
+            headers(&[
+                ("content-type", "application/json"),
+                ("content-encoding", "identity"),
+            ]),
+            headers(&[]),
+        ] {
+            assert!(is_json_in_the_clear(&readable), "{readable:?}");
+        }
+        for relayed in [
+            headers(&[("content-type", "text/event-stream")]),
+            headers(&[("content-type", "application/x-ndjson")]),
+            headers(&[("content-type", "image/png")]),
+            headers(&[("content-type", "text/html")]),
+            headers(&[
+                ("content-type", "application/json"),
+                ("content-encoding", "gzip"),
+            ]),
+        ] {
+            assert!(!is_json_in_the_clear(&relayed), "{relayed:?}");
+        }
     }
 
     #[test]

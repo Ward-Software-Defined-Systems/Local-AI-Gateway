@@ -185,15 +185,16 @@ and will charge it. What is not covered is the wait for the answer's head, on an
 gaps).
 
 **The job URLs.** The receipt and every status name `status_url` and `cancel_url` on Higgsfield's origin.
-With `rewrite_job_urls` the answer is read whole and those two top-level fields, when they are under the
-configured upstream, are moved to `RequestMeta.client_base`: the listener's scheme, the authority the
-request named (the request target's under HTTP/2, else `Host`, taken only when it is a plain
-`host[:port]`) and the prefix as the client spelled it. Each value is replaced where the parser found it:
-`Members` reads the top-level object with every value lent as a slice of the input (`RawValue`), and the
-slice's address is its place. Nothing is searched for and nothing is written out again, so every other
-byte is the upstream's: the same URL elsewhere in the answer stays, and a value written with escapes is
-found as surely as a plain one. The parser and the capture run on the rewritten bytes (`drive` takes them
-as a one-chunk stream), so the stored body is what the client received.
+With `rewrite_job_urls` an answer that is JSON by its content type and not compressed is read whole
+(anything else, a stream above all, is relayed as it comes, since holding it would stall it) and those two
+top-level fields, when they are under the configured upstream, are moved to `RequestMeta.client_base`: the
+listener's scheme, the authority the request named (the request target's under HTTP/2, else `Host`, taken
+only when it is a plain `host[:port]`) and the prefix as the client spelled it. Each value is replaced
+where the parser found it: `Members` reads the top-level object with every value lent as a slice of the
+input (`RawValue`), and the slice's address is its place. Nothing is searched for and nothing is written
+out again, so every other byte is the upstream's: the same URL elsewhere in the answer stays, and a value
+written with escapes is found as surely as a plain one. The parser and the capture run on the rewritten
+bytes (`drive` takes them as a one-chunk stream), so the stored body is what the client received.
 
 **Cost.** `inference` builds a `CostProbe` for an accepted submission (`estimate_cost`): `POST
 {upstream}/estimate/{endpoint id}` with the submission's body and the client's credential headers, and
