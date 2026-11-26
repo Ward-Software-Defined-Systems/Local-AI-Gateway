@@ -1135,6 +1135,7 @@ async fn a_job_is_followed_without_passthrough_rows_or_stored_bodies() {
     })
     .await;
     let submission = fx.submit().await;
+    let mut all = fx.proxy.ctx.events.subscribe();
     let resp = fx
         .get(&format!("/higgsfield/requests/{JOB}/status"))
         .send()
@@ -1151,6 +1152,11 @@ async fn a_job_is_followed_without_passthrough_rows_or_stored_bodies() {
         "the status read left no row"
     );
     assert_eq!(fx.proxy.ctx.inflight_count(), 0);
+    assert_eq!(
+        announced(&mut all),
+        0,
+        "a read that leaves no row is not announced: nothing would ever say it ended"
+    );
     let id = submission.id;
     let detail = store
         .reads

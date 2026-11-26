@@ -51,7 +51,8 @@ use crate::error::ProxyError;
 use crate::http::{self, MAX_MODEL_NAME};
 use crate::listener::ProxyState;
 use crate::pipeline::{
-    RequestMeta, build_response, finish_simple, gateway_error_response, relay_recorded, stored_body,
+    RequestMeta, announce, build_response, finish_simple, gateway_error_response, relay_recorded,
+    stored_body,
 };
 use crate::rejection;
 
@@ -229,12 +230,7 @@ pub async fn job_exchange(
 
 async fn exchange(st: ProxyState, meta: RequestMeta, parts: Parts, call: JobCall) -> Response {
     st.ctx.inflight_insert(meta.inflight(RequestKind::Http));
-    publish(
-        &st.ctx.events,
-        GatewayEvent::RequestStarted {
-            request: meta.inflight(RequestKind::Http),
-        },
-    );
+    announce(&st, &meta);
     let url = meta.upstream_url();
     let mut headers = http::forwardable(&parts.headers, true);
     // The answer is read, and the gateway decompresses nothing.

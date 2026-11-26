@@ -2379,6 +2379,17 @@ async fn bodies_are_captured_and_stored_for_a_streamed_exchange() {
     );
 }
 
+/// How many requests `events` has been told have started, of those waiting in it.
+fn announced(events: &mut EventReceiver) -> usize {
+    let mut started = 0;
+    while let Ok(event) = events.try_recv() {
+        if matches!(event.as_ref(), GatewayEvent::RequestStarted { .. }) {
+            started += 1;
+        }
+    }
+    started
+}
+
 #[tokio::test]
 async fn passthrough_recording_can_be_switched_off() {
     let mock = Router::new().route("/api/tags", get(|| async { r#"{"models":[]}"# }));
@@ -2390,6 +2401,7 @@ async fn passthrough_recording_can_be_switched_off() {
         },
     )
     .await;
+    let mut all = proxy.ctx.events.subscribe();
     let resp = reqwest::Client::new()
         .get(format!("{}/api/tags", proxy.url))
         .send()
@@ -2400,6 +2412,9 @@ async fn passthrough_recording_can_be_switched_off() {
     let _ = resp.text().await.unwrap();
     assert!(no_record_within(&mut proxy.events, Duration::from_millis(300)).await);
     assert_eq!(proxy.ctx.inflight_count(), 0);
+    // Nor was it announced: a dashboard drops an in-flight entry on the record that completes it, and
+    // an exchange that is not recorded sends none, so the entry would never go.
+    assert_eq!(announced(&mut all), 0);
 }
 
 #[tokio::test]

@@ -392,12 +392,7 @@ async fn passthrough_send(
     strip_length: bool,
 ) -> Response {
     st.ctx.inflight_insert(meta.inflight(RequestKind::Http));
-    publish(
-        &st.ctx.events,
-        GatewayEvent::RequestStarted {
-            request: meta.inflight(RequestKind::Http),
-        },
-    );
+    announce(&st, &meta);
     let url = meta.upstream_url();
     let mut headers = http::forwardable(&parts.headers, strip_length);
     headers.insert("x-request-id", request_id_value(meta.id));
@@ -443,6 +438,21 @@ async fn passthrough_send(
         &resp_headers,
         Box::pin(upstream.bytes_stream()),
     )
+}
+
+/// Tells the dashboards that a passthrough exchange has started, when its end will be told too. A
+/// dashboard drops an in-flight entry on the record that completes it, and an exchange that is not
+/// recorded (`record_passthrough = false`) sends none: announced, its entry would stay in every open
+/// dashboard until the page was reloaded, one for each poll.
+pub(crate) fn announce(st: &ProxyState, meta: &RequestMeta) {
+    if meta.flags.record_passthrough {
+        publish(
+            &st.ctx.events,
+            GatewayEvent::RequestStarted {
+                request: meta.inflight(RequestKind::Http),
+            },
+        );
+    }
 }
 
 /// Relays an upstream body unread and records the exchange as metadata when the body ends: the bytes
