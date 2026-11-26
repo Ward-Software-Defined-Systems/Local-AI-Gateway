@@ -158,19 +158,31 @@ it came too. Bodies bound for Higgsfield are scanned like any provider's.
 `canceled`).
 
 **Following the job.** `handle` sends a body-less `GET /requests/{id}/status` or `POST
-/requests/{id}/cancel` to `higgsfield::job_exchange`, which forwards it, reads the small answer (up to
-256 KiB; a longer or compressed one is relayed unread) and applies what it says to the row that submitted
-the job, through the store's `update_job`: a status that is not terminal replaces the stop reason; a
-terminal one, or an accepted cancel, also clears `job_pending`, makes the job's end the row's (`ended_at`,
-`total_ms` from the submission to the moment the end was seen), keeps Higgsfield's `error` for a failure,
-sets the cost to zero when the job is not charged, and replaces the stored response body with the final
-answer. The exchange itself is recorded as the passthrough row it always was, now with `job_id`. Nothing is
-held in memory between a submission and its status reads: the update finds its row by `(backend, job_id)`
-among the pending ones, so it applies once however often a finished status is read again, a status about
-a job this gateway did not see submitted changes nothing, and a restart in between loses nothing. It
-relies on one ordering: a client cannot read a status before it has the receipt, `drive` holds the
-client's body open until the record has been handed to the store, and the store applies its commands in
-the order they were sent.
+/requests/{id}/cancel` to `higgsfield::job_exchange`, which forwards it, reads the small answer (up to 256
+KiB; a longer or compressed one is relayed unread) and applies what it says to the row that submitted the
+job, through the store's `update_job`: a status that is not terminal replaces the stop reason; a terminal
+one, or an accepted cancel, also clears `job_pending`, makes the job's end the row's (`ended_at`,
+`total_ms` from the submission to the moment the end was seen), keeps Higgsfield's `error` for a failure
+and sets the cost to zero when the job is not charged. A final status also takes the receipt's place as
+the stored response body; an accepted cancel is a 202 with no body, so the receipt stays. The exchange
+itself is recorded as the passthrough row it always was, now with `job_id`. Nothing is held in memory
+between a submission and its status reads: the update finds its row by `(backend, job_id)` among the
+pending ones, so it applies once however often a finished status is read again, a status about a job this
+gateway did not see submitted changes nothing, and a restart in between loses nothing. It relies on one
+ordering: a client cannot read a status before it has the receipt, `drive` holds the client's body open
+until the record has been handed to the store, and the store applies its commands in the order they were
+sent.
+
+**A client that hangs up.** hyper drops a handler when its client goes, and whatever the handler was
+awaiting goes with it. Neither read of a Higgsfield answer is awaited there. A status read or a cancel
+runs in a task of its own (`job_exchange` spawns it and waits), so it is carried to its end, its row is
+told and its in-flight entry is cleared whoever is still listening; a cancel the client did not wait for
+is still a cancel. A submission's receipt is read as the first step of the stream `drive` is given, in the
+driver's task, and the head goes to the client before it: if the client leaves while the receipt is
+arriving, the driver reads on for the rest (`SubmitParser::awaiting_trailer` is true until the object is
+whole, the same grace a language model's usage frame gets), because Higgsfield has accepted the generation
+and will charge it. What is not covered is the wait for the answer's head, on any backend (see Known
+gaps).
 
 **The job URLs.** The receipt and every status name `status_url` and `cancel_url` on Higgsfield's origin.
 With `rewrite_job_urls` the answer is read whole and those two top-level fields, when they are under the
@@ -387,6 +399,11 @@ left out of the response scan on the reading that it is an S3 URL).
 - An error inside a 2xx stream is recorded as `failed` or `rejected` with the 200 status the client already
   received.
 - Open streams that outlive the shutdown grace are cut without a `client_aborted` record.
+- A client that hangs up before the backend has sent the head of its answer leaves no record, and its
+  in-flight entry stays until restart: hyper drops the handler while it awaits the upstream call
+  (`inference`, `passthrough_send`), and nothing there records the abandonment. Every backend, every format.
+  Dropping the call is also what tells a backend to stop, so the cure is a record written when the handler
+  is dropped, not a call that outlives its client.
 - An upstream's error answer (any non-2xx) is stored as it came and is not scanned. One that echoes the
   request puts back in the store what redaction took out of the request's own copy: FastAPI's validation
   items, which Higgsfield's 422 is a list of by its reference, carry the offending `input`. It takes a

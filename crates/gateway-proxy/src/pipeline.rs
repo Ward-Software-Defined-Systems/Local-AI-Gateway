@@ -20,7 +20,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures_util::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt, stream};
 use gateway_core::events::{GatewayEvent, publish};
 use gateway_core::routing::RoutedBy;
 use gateway_core::types::{
@@ -803,17 +803,28 @@ async fn inference(st: ProxyState, mut meta: RequestMeta, req: Request) -> Respo
             };
             // Higgsfield names a request's status and cancel URLs on its own origin. Its answer is read
             // whole (a few hundred bytes) and the two URLs are moved to the address the client used
-            // before it goes on, so the parser and the capture see what the client receives.
+            // before it goes on, so the parser and the capture see what the client receives. The reading
+            // is the stream's own first step, so it happens in the driver's task and not in this
+            // handler: a client that hangs up drops the handler, and an accepted generation whose
+            // receipt was being read here would have left no record.
             match higgsfield::rewrite_target(&meta, &resp_headers) {
                 Some(client_base) => {
-                    let answer = match higgsfield::read_answer(upstream).await {
-                        Ok(whole) => {
-                            let moved =
-                                higgsfield::rewrite_job_urls(&whole, &meta.upstream, client_base);
-                            higgsfield::one_chunk(moved.map(Bytes::from).unwrap_or(whole))
+                    let (upstream_base, client_base) =
+                        (meta.upstream.clone(), client_base.to_string());
+                    let answer = stream::once(async move {
+                        match higgsfield::read_answer(upstream).await {
+                            Ok(whole) => {
+                                let moved = higgsfield::rewrite_job_urls(
+                                    &whole,
+                                    &upstream_base,
+                                    &client_base,
+                                );
+                                higgsfield::one_chunk(moved.map(Bytes::from).unwrap_or(whole))
+                            }
+                            Err(as_sent) => as_sent,
                         }
-                        Err(as_sent) => as_sent,
-                    };
+                    })
+                    .flatten();
                     drive(answer, finisher)
                 }
                 None => drive(upstream.bytes_stream(), finisher),

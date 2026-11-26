@@ -32,6 +32,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::Request;
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, header};
 use axum::response::Response;
 use bytes::{Bytes, BytesMut};
@@ -205,6 +206,11 @@ pub fn job_call(method: &Method, path: &str) -> Option<JobCall> {
 ///
 /// Nothing is kept between a submission and its status reads but the row itself. A status about a job
 /// this gateway did not see submitted, or one that has ended already, changes no row.
+///
+/// The exchange runs in a task of its own. A client that hangs up drops the handler it was being served
+/// by, and an exchange cut off there would leave its in-flight entry behind, its answer unread and the
+/// job's row untold. The task goes to its end whoever is still listening: a cancel the client did not
+/// wait for is still a cancel.
 pub async fn job_exchange(
     st: ProxyState,
     mut meta: RequestMeta,
@@ -213,6 +219,13 @@ pub async fn job_exchange(
 ) -> Response {
     meta.job_id = Some(call.job_id().to_string());
     let (parts, _body) = req.into_parts();
+    let unreached = gateway_error_response(&meta, &ProxyError::UpstreamUnreachable);
+    tokio::spawn(exchange(st, meta, parts, call))
+        .await
+        .unwrap_or(unreached)
+}
+
+async fn exchange(st: ProxyState, meta: RequestMeta, parts: Parts, call: JobCall) -> Response {
     st.ctx.inflight_insert(meta.inflight(RequestKind::Http));
     publish(
         &st.ctx.events,

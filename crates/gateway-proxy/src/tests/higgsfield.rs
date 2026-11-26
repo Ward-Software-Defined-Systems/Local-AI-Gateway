@@ -4,6 +4,7 @@
 //! once with a request id and two URLs of the API's own origin, and the result is read from the status URL.
 
 use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
@@ -42,6 +43,8 @@ struct Higgsfield {
     started: Arc<AtomicBool>,
     /// What an estimate is answered with instead of the price, when set.
     estimate: Arc<Mutex<Option<(StatusCode, Value)>>>,
+    /// When set, the next answer is sent in two halves, and the second waits for this.
+    stall: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 }
 
 impl Higgsfield {
@@ -54,6 +57,28 @@ impl Higgsfield {
     }
 
     async fn answer(&self, req: Request) -> Response {
+        let response = self.respond(req).await;
+        let Some(release) = self.stall.lock().unwrap().take() else {
+            return response;
+        };
+        // The head and the first half at once, the rest when the test says so.
+        let (mut parts, body) = response.into_parts();
+        let whole = axum::body::to_bytes(body, 1 << 20)
+            .await
+            .unwrap_or_default();
+        let rest = whole.slice(whole.len() / 2..);
+        let first = whole.slice(..whole.len() / 2);
+        parts.headers.remove(header::CONTENT_LENGTH);
+        let halves = futures_util::stream::once(async move { Ok::<_, Infallible>(first) }).chain(
+            futures_util::stream::once(async move {
+                release.notified().await;
+                Ok::<_, Infallible>(rest)
+            }),
+        );
+        Response::from_parts(parts, Body::from_stream(halves))
+    }
+
+    async fn respond(&self, req: Request) -> Response {
         let (parts, body) = req.into_parts();
         let bytes = axum::body::to_bytes(body, 1 << 20)
             .await
@@ -1609,4 +1634,113 @@ async fn a_dot_segment_never_turns_the_estimate_into_a_submission() {
     assert_ne!(record.backend, Backend::Higgsfield);
     assert_eq!(record.path, "/z-image/turbo");
     assert!(asked(&fx.higgsfield).is_empty());
+}
+
+/// Opens a connection, writes `request` and hands the socket back, for a client that hangs up when the
+/// test says so.
+async fn connect_and_send(proxy_url: &str, request: String) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let addr = proxy_url.trim_start_matches("http://");
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
+/// Whether the head of an answer arrives on `stream` within two seconds.
+async fn head_arrives(stream: &mut tokio::net::TcpStream) -> bool {
+    use tokio::io::AsyncReadExt;
+    let read = async {
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+            }
+            if seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                return true;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), read)
+        .await
+        .unwrap_or(false)
+}
+
+/// Returns once the mock has been asked `n` times.
+async fn asked_times(mock: &Higgsfield, n: usize) {
+    let asked = async {
+        while mock.calls().len() < n {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), asked)
+        .await
+        .expect("the mock is asked");
+}
+
+/// A client that hangs up while Higgsfield's receipt is still arriving has submitted a generation all the
+/// same: it was accepted, and it will be charged. The answer's head goes to the client at once, the receipt
+/// is read to its end whoever is still listening, and the row is the job's.
+#[tokio::test]
+async fn a_client_that_hangs_up_mid_receipt_still_leaves_the_jobs_row() {
+    let (mut fx, _store, _dir) = stored(unpriced()).await;
+    let release = Arc::new(tokio::sync::Notify::new());
+    *fx.higgsfield.stall.lock().unwrap() = Some(release.clone());
+    let body = r#"{"prompt":"a lighthouse"}"#;
+    let mut client = connect_and_send(
+        &fx.proxy.url,
+        format!(
+            "POST /higgsfield/z-image/turbo HTTP/1.1\r\nHost: gateway\r\nAuthorization: {KEY}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert!(
+        head_arrives(&mut client).await,
+        "the head is sent before the receipt has been read whole"
+    );
+    // Half the receipt is with the gateway. The client leaves, and then the rest comes.
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    release.notify_one();
+    let record = next_record(&mut fx.proxy.events).await;
+    assert_eq!(record.api_format, ApiFormat::HiggsfieldGenerate);
+    assert_eq!(record.job_id.as_deref(), Some(JOB));
+    assert!(record.job_pending);
+    assert_eq!(record.stop_reason.as_deref(), Some("queued"));
+    assert_eq!(record.outcome, Outcome::Completed, "Higgsfield answered");
+    assert_eq!(fx.proxy.ctx.inflight_count(), 0);
+}
+
+/// A status read whose client hangs up before the answer has come is carried to its end all the same: what
+/// it says of the job reaches the row, the exchange is recorded and nothing is left in flight.
+#[tokio::test]
+async fn a_status_read_whose_client_hangs_up_still_ends_the_job() {
+    let (mut fx, _store, _dir) = stored(unpriced()).await;
+    let submission = fx.submit().await;
+    fx.higgsfield.will_say(&["completed"]);
+    let release = Arc::new(tokio::sync::Notify::new());
+    *fx.higgsfield.stall.lock().unwrap() = Some(release.clone());
+    let client = connect_and_send(
+        &fx.proxy.url,
+        format!(
+            "GET /higgsfield/requests/{JOB}/status HTTP/1.1\r\nHost: gateway\r\nAuthorization: {KEY}\r\n\r\n"
+        ),
+    )
+    .await;
+    asked_times(&fx.higgsfield, 2).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    release.notify_one();
+    let (row, change) = next_update(&mut fx.updates).await;
+    assert_eq!(change, RecordChange::JobFinished);
+    assert_eq!(row.id, submission.id);
+    assert_eq!(row.stop_reason.as_deref(), Some("completed"));
+    let read = next_record(&mut fx.proxy.events).await;
+    assert_eq!(read.job_id.as_deref(), Some(JOB));
+    assert_eq!(read.api_format, ApiFormat::Passthrough);
+    assert_eq!(fx.proxy.ctx.inflight_count(), 0);
 }

@@ -32,8 +32,11 @@ impl StreamParser for SubmitParser {
         Vec::new()
     }
 
+    /// A receipt is all of a piece: there is no job to record until the whole object has arrived. A client
+    /// that hangs up while it is arriving has submitted its generation all the same, so the driver reads
+    /// on for the rest of it, as it does for a language model's usage frame.
     fn awaiting_trailer(&self) -> bool {
-        false
+        !self.overflow && serde_json::from_slice::<serde_json::Value>(&self.buf).is_err()
     }
 
     fn finalize(self: Box<Self>, wall: &WallClock) -> Option<Parsed> {
@@ -84,6 +87,26 @@ mod tests {
             assert!(parsed.timings_estimated);
             assert!(parsed.total_ms > 0.0);
         }
+    }
+
+    /// What the driver asks when the client has hung up: is there more of this answer worth reading? Of
+    /// a receipt, all of it, until the object is whole.
+    #[test]
+    fn a_receipt_is_awaited_until_it_is_whole() {
+        let mut parser = SubmitParser::new();
+        assert!(parser.awaiting_trailer(), "nothing has arrived");
+        let (first, rest) = RECEIPT.split_at(RECEIPT.len() / 2);
+        parser.push(first);
+        assert!(parser.awaiting_trailer(), "half a receipt names no job");
+        parser.push(rest);
+        assert!(!parser.awaiting_trailer(), "the receipt is whole");
+
+        let mut too_long = SubmitParser::new();
+        too_long.push(&vec![b'x'; ANSWER_CAP + 1]);
+        assert!(
+            !too_long.awaiting_trailer(),
+            "an answer past the cap is not read, so there is nothing to wait for"
+        );
     }
 
     #[test]
