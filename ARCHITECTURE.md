@@ -333,9 +333,10 @@ fingerprint in the Settings tab. Clients trust the CA; the leaf is not meant to 
   `hf-secret` join the redacted headers; credential query parameters are redacted in the stored query and
   in logged URLs. An error summary is a line of the backend's own message and is logged, so it is read
   from the copy of the answer that is kept, redacted where the scan found something, and it never takes a
-  value that can echo the request: of Higgsfield's `detail` it keeps the `msg` of a validation item and
-  the field's name when that is a plain word (for a parameter the API does not know, the name is the
-  client's spelling), never the item's `input`. It is one line, and so is the feed line it is written
+  value that can echo the request: of Higgsfield's `detail` it keeps the field and the validator's words
+  of a refusal line and not the value the line quotes (`refusal_without_its_value`; any other line that
+  quotes something is kept up to the quote), and of a validation item the `msg` and the field's name when
+  that is a plain word, never the item's `input`. It is one line, and so is the feed line it is written
   into: control characters and line breaks become spaces (`rejection::one_line`), whichever of the
   record's texts they came in.
 - A finding never carries the matched value: fingerprint and masked preview only. Nothing typed into the

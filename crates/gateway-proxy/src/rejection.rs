@@ -69,7 +69,7 @@ pub fn in_stream_error(frame: &Value) -> Option<String> {
 /// know, the item's `loc` ends in the name as the client wrote it, and that is the client's text too.
 fn detail_message(body: &Value) -> Option<String> {
     match body.as_object()?.get("detail")? {
-        Value::String(text) => Some(text.clone()),
+        Value::String(text) => refusal_without_its_value(text),
         Value::Array(items) => {
             let parts: Vec<String> = items
                 .iter()
@@ -96,20 +96,107 @@ fn detail_message(body: &Value) -> Option<String> {
     }
 }
 
+/// What a schema validator says of a value, from where its own words begin. Higgsfield refuses a parameter
+/// with one line, `resolution: '8k' is not one of ['1k', '2k']`: the field, the value as the client sent
+/// it (whole, however long; captured 2026-11-26), and then what was wrong with it. The wording is the
+/// `jsonschema` library's, and these are the phrases its last part opens with.
+const SAID_OF_A_VALUE: &[&str] = &[
+    " is not one of ",
+    " is not of type ",
+    " is not valid under any of the given schemas",
+    " is valid under each of ",
+    " is not a multiple of ",
+    " is not a ",
+    " is too long",
+    " is too short",
+    " is less than the minimum of ",
+    " is less than or equal to the minimum of ",
+    " is greater than the maximum of ",
+    " is greater than or equal to the maximum of ",
+    " does not match ",
+    " does not contain items matching the given schema",
+    " has non-unique elements",
+    " was expected",
+    " should be non-empty",
+    " should not be valid under ",
+    " is a dependency of ",
+    REQUIRED,
+];
+
+/// The one phrase whose subject the schema wrote: `'prompt' is a required property` names a parameter
+/// the client did not send.
+const REQUIRED: &str = " is a required property";
+
+/// A `detail` line without the value it refused: the field and the validator's words about it. The value
+/// is the client's text, and what is kept here is logged.
+///
+/// A line that is not a validator's is the server's own and stands as it is, unless it quotes something:
+/// what a refusal quotes is as a rule what it was sent, so such a line is kept up to its first quote.
+fn refusal_without_its_value(detail: &str) -> Option<String> {
+    // The value comes before the validator's words and may hold any of its phrases itself, so those
+    // words begin at the last phrase in the line.
+    let said = SAID_OF_A_VALUE
+        .iter()
+        .filter_map(|phrase| detail.rfind(phrase).map(|at| (at, *phrase)))
+        .max_by_key(|(at, _)| *at);
+    if let Some((at, phrase)) = said {
+        let (field, value) = match detail[..at].split_once(": ") {
+            Some((field, value)) if field.is_empty() || is_plain_name(field) => (field, value),
+            _ => ("", &detail[..at]),
+        };
+        if looks_like_a_value(value) {
+            let words = detail[at..].trim_start();
+            let named = (phrase == REQUIRED && is_quoted_name(value)).then_some(value);
+            return Some(match (field.is_empty(), named) {
+                (true, Some(name)) => format!("{name} {words}"),
+                (true, None) => words.to_string(),
+                (false, Some(name)) => format!("{field}: {name} {words}"),
+                (false, None) => format!("{field}: {words}"),
+            });
+        }
+    }
+    match detail.find(['\'', '"']) {
+        None => Some(detail.to_string()),
+        Some(quote) => {
+            let own = detail[..quote].trim_end_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '(' | ':' | ',' | '=')
+            });
+            (!own.is_empty()).then(|| own.to_string())
+        }
+    }
+}
+
+/// Whether `text` begins the way a value is written out by the validator: a quoted string, a number, an
+/// object, a list, or one of Python's three words.
+fn looks_like_a_value(text: &str) -> bool {
+    text.starts_with(['\'', '"', '{', '[', '-'])
+        || text.starts_with(|c: char| c.is_ascii_digit())
+        || matches!(text, "None" | "True" | "False")
+}
+
+/// A name of at most 64 letters, digits, `_`, `-` and `.`: a field, or a step of the path to one.
+fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// A plain name in single quotes, as the validator writes the name of a property.
+fn is_quoted_name(text: &str) -> bool {
+    text.strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .is_some_and(is_plain_name)
+}
+
 /// The last step of a validation item's `loc`, as it is shown: an index, or a name that is a plain word
 /// of at most 64 letters, digits, `_`, `-` and `.`. Anything else is left out, and the message stands
 /// without its field.
 fn field_name(last: &Value) -> Option<String> {
     match last {
         Value::Number(index) => Some(index.to_string()),
-        Value::String(name) => {
-            let plain = !name.is_empty()
-                && name.len() <= 64
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
-            plain.then(|| name.clone())
-        }
+        Value::String(name) => is_plain_name(name).then(|| name.clone()),
         _ => None,
     }
 }
@@ -295,8 +382,9 @@ mod tests {
         );
     }
 
-    /// Higgsfield's three error shapes, as its reference gives them. The validation item's `input` is the
-    /// client's own value and stays out of the summary.
+    /// The three shapes a `detail` takes. The list is FastAPI's own validation error, which Higgsfield's
+    /// reference allows for and which was not among the answers captured; its `input` is the client's own
+    /// value and stays out of the summary.
     #[test]
     fn a_detail_summarises_to_its_message_and_never_to_the_refused_input() {
         assert_eq!(
@@ -328,6 +416,105 @@ mod tests {
             r#"{"detail":""}"#,
         ] {
             assert_eq!(error_summary(unreadable.as_bytes()), None, "{unreadable}");
+        }
+    }
+
+    /// Higgsfield's refusals as it sent them on 2026-11-26. A parameter it refuses comes back as one line:
+    /// the field, the value as the client sent it (all of it: the 300 characters of
+    /// `400-not-one-of-long-value.json` are there), and then what was wrong with it. The summary is the
+    /// field and those last words. The value is the client's text, and a summary is logged.
+    #[test]
+    fn a_refusal_from_higgsfield_is_summarised_without_the_value_it_refused() {
+        macro_rules! captured {
+            ($name:literal) => {
+                &include_bytes!(concat!("../../../fixtures/higgsfield/", $name))[..]
+            };
+        }
+        for (body, summary) in [
+            (
+                captured!("400-not-one-of.json"),
+                "resolution: is not one of ['1k', '2k']",
+            ),
+            (
+                captured!("400-not-one-of-quoted-value.json"),
+                "resolution: is not one of ['1k', '2k']",
+            ),
+            (
+                captured!("400-not-one-of-long-value.json"),
+                "aspect_ratio: is not one of ['1:1', '2:3', '3:2', '3:4', '4:3', '7:9', '9:7', '9:16', '16:9', '21:9']",
+            ),
+            (
+                captured!("400-not-of-type.json"),
+                "prompt: is not of type 'string'",
+            ),
+            (
+                captured!("400-not-of-type-quoted.json"),
+                "seed: is not of type 'integer'",
+            ),
+            (
+                captured!("400-less-than-minimum.json"),
+                "seed: is less than the minimum of 0",
+            ),
+            // A missing parameter is named by the schema, not by the client.
+            (
+                captured!("400-required-property.json"),
+                "'prompt' is a required property",
+            ),
+            // What it says of nothing the client sent stands as it is.
+            (
+                captured!("401-invalid-credentials.json"),
+                "Invalid credentials",
+            ),
+            (captured!("404-model-not-found.json"), "model_not_found"),
+            (captured!("404-request-not-found.json"), "Not found"),
+            (
+                captured!("422-idempotency-key-reused.json"),
+                "Idempotency-Key was already used with different request parameters",
+            ),
+            (captured!("500-not-json.json"), "Internal Server Error"),
+            (
+                captured!("cancel-400-in-progress.json"),
+                "Request is in progress",
+            ),
+        ] {
+            assert_eq!(error_summary(body).as_deref(), Some(summary));
+        }
+        let long = error_summary(captured!("400-not-one-of-long-value.json")).unwrap();
+        assert!(!long.contains("marker-value"), "{long}");
+
+        // The same wording with values a capture did not have.
+        for (detail, summary) in [
+            // The value may hold the validator's own phrases: its words begin at the last of them.
+            (
+                "prompt: 'this is too long and is not one of mine' is not of type 'integer'",
+                Some("prompt: is not of type 'integer'"),
+            ),
+            ("prompt: 'x' is too long", Some("prompt: is too long")),
+            (
+                "style: {'a': 'b'} is not of type 'string'",
+                Some("style: is not of type 'string'"),
+            ),
+            (
+                "items.0.url: 'x' does not match '^https://'",
+                Some("items.0.url: does not match '^https://'"),
+            ),
+            ("'x' is too short", Some("is too short")),
+            // Not a validator's line: the server's own words, kept whole when they quote nothing.
+            ("The request is too long", Some("The request is too long")),
+            ("Request is in progress", Some("Request is in progress")),
+            // A line that quotes something and is no validator's is kept up to the quote.
+            (
+                "Additional properties are not allowed ('bogus' was unexpected)",
+                Some("Additional properties are not allowed"),
+            ),
+            ("'a secret' cannot be used here", None),
+        ] {
+            let body = serde_json::json!({ "detail": detail }).to_string();
+            assert_eq!(
+                error_summary(body.as_bytes()).as_deref(),
+                summary,
+                "{detail}"
+            );
         }
     }
 

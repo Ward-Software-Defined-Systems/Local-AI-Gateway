@@ -486,18 +486,21 @@ async fn a_generation_carrying_a_secret_is_blocked_in_higgsfields_error_shape() 
 }
 
 /// Higgsfield's own refusal reaches the client as it was sent and is recorded with its message: the field
-/// and what was wrong with it, not the value the client sent.
+/// and what was wrong with it, not the value the client sent. The refusal is the one captured on
+/// 2026-11-26, a 400 whose one line quotes the value.
 #[tokio::test]
 async fn a_refused_generation_is_recorded_with_higgsfields_message() {
     let mut fx = unified(Options::default()).await;
-    let refusal = json!({"detail": [{
-        "type": "literal_error",
-        "loc": ["body", "resolution"],
-        "msg": "Input should be '1k' or '2k'",
-        "input": "8k",
-    }]});
+    let refusal: Value = serde_json::from_slice(include_bytes!(
+        "../../../../fixtures/higgsfield/400-not-one-of.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        refusal["detail"],
+        "resolution: '8k' is not one of ['1k', '2k']"
+    );
     fx.higgsfield
-        .answer_next(StatusCode::UNPROCESSABLE_ENTITY, refusal.clone());
+        .answer_next(StatusCode::BAD_REQUEST, refusal.clone());
     let resp = fx
         .post(
             "/higgsfield/z-image/turbo",
@@ -506,20 +509,21 @@ async fn a_refused_generation_is_recorded_with_higgsfields_message() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body, refusal, "the client gets Higgsfield's answer");
     let record = next_record(&mut fx.proxy.events).await;
     assert_eq!(
         record.outcome,
         Outcome::Failed {
-            status: 422,
+            status: 400,
             source: FailureSource::Upstream
         }
     );
     assert_eq!(
         record.error_summary.as_deref(),
-        Some("resolution: Input should be '1k' or '2k'")
+        Some("resolution: is not one of ['1k', '2k']"),
+        "the field and the validator's words, without the value"
     );
     assert_eq!(record.stop_reason, None);
     assert_eq!(record.job_id, None, "a refused submission is no job");
