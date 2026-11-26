@@ -58,8 +58,14 @@ pub async fn run(
     }
 }
 
-/// One line per feed row, in the TUIs' headless format: `~` marks an estimate.
+/// One line per feed row, in the TUIs' headless format: `~` marks an estimate. One line whatever the
+/// record holds: the model's name is the client's text and the stop reason and the error are a server's,
+/// and none of them may bring a line break or an escape of its own into the log.
 pub fn feed_line(record: &RequestRecord) -> String {
+    gateway_proxy::rejection::one_line(&feed_text(record))
+}
+
+fn feed_text(record: &RequestRecord) -> String {
     let time = record.ended_at.with_timezone(&Local).format("%H:%M:%S");
     let model = record
         .model_resolved
@@ -216,6 +222,33 @@ mod tests {
             rule_id: "aws".into(),
         }));
         assert!(line.ends_with("| BLOCKED rule=aws"), "{line}");
+    }
+
+    /// A feed line is one line. A record's model name is what the client wrote and its stop reason and
+    /// error are what a server wrote; text with a line break in it would write a second, made-up line
+    /// into the log.
+    #[test]
+    fn a_feed_line_is_one_line_whatever_the_record_holds() {
+        let forged = "\n12:00:00 anthropic claude | prompt=1 gen=1";
+        let mut done = record(Outcome::Completed);
+        done.model_resolved = Some(format!("qwen3:14b{forged}"));
+        done.stop_reason = Some(format!("stop{forged}"));
+        let mut failed = record(Outcome::Failed {
+            status: 422,
+            source: FailureSource::Upstream,
+        });
+        failed.error_summary = Some(format!("refused{forged}\r\n\u{1b}[2J"));
+        let mut job = record(Outcome::Completed);
+        job.job_id = Some("j1".into());
+        job.error_summary = Some(format!("failed{forged}"));
+        for record in [done, failed, job] {
+            let line = feed_line(&record);
+            assert!(!line.chars().any(char::is_control), "{line:?}");
+            assert!(
+                line.contains("12:00:00 anthropic claude"),
+                "the text stays, on the one line"
+            );
+        }
     }
 
     /// A Higgsfield generation is written twice: when it is submitted, and when its job has ended.

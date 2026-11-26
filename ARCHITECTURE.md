@@ -311,13 +311,16 @@ fingerprint in the Settings tab. Clients trust the CA; the leaf is not meant to 
 - The gateway holds no provider keys. A client's credentials go only to the backend its request resolved
   to; a request whose headers belong to another provider is refused; a cloud provider's redirect is never
   followed.
-- No request or response body, header value or access token is ever written to the log. Bodies reach
-  only the SQLite capture store: request bodies and reply text DLP-redacted, an upstream's error answer
-  and Higgsfield's answers as they came (neither is scanned). `x-goog-api-key`, `hf-api-key` and
-  `hf-secret` join the redacted headers; credential query parameters are redacted in the stored query and
-  in logged URLs. An error summary is a line of the backend's own message and is logged, so it never takes
-  a value that can echo the request: of Higgsfield's `detail` it keeps the `msg` and field of a validation
-  item, never the item's `input`.
+- No request or response body, header value or access token is ever written to the log. Bodies reach only
+  the SQLite capture store: request bodies and reply text DLP-redacted, an upstream's error answer and
+  Higgsfield's answers as they came (neither is scanned). `x-goog-api-key`, `hf-api-key` and `hf-secret`
+  join the redacted headers; credential query parameters are redacted in the stored query and in logged
+  URLs. An error summary is a line of the backend's own message and is logged, so it never takes a value
+  that can echo the request: of Higgsfield's `detail` it keeps the `msg` of a validation item and the
+  field's name when that is a plain word (for a parameter the API does not know, the name is the client's
+  spelling), never the item's `input`. It is one line, and so is the feed line it is written into: control
+  characters and line breaks become spaces (`rejection::one_line`), whichever of the record's texts they
+  came in.
 - A finding never carries the matched value: fingerprint and masked preview only. Nothing typed into the
   test box is stored or logged.
 - Unknown `config.toml` keys are errors. Validation errors stop startup and refuse a reload; warnings are logged.

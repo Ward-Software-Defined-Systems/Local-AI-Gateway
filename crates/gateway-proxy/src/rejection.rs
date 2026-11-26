@@ -9,9 +9,19 @@ use serde_json::Value;
 /// A server's error message is cut here before it is kept.
 pub const ERROR_MESSAGE_MAX: usize = 256;
 
+/// `text` on one line: every control character (a line break, a tab, an escape) and every run of white
+/// space is one space. A server's message is kept on a record, shown in a table cell and written into a
+/// log line; one that brought its own line breaks would write lines of its own into that log.
+pub fn one_line(text: &str) -> String {
+    text.split(|c: char| c.is_control() || c.is_whitespace())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The message of an error body: `error.message` when that is a string, `error` itself when it is one,
 /// a top-level `message`, the message of a `detail` (`detail_message`), otherwise the first line of the
-/// text. Cut at `ERROR_MESSAGE_MAX` on a character boundary.
+/// text. On one line (`one_line`) and cut at `ERROR_MESSAGE_MAX` on a character boundary.
 pub fn error_summary(body: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(body);
     let message = match serde_json::from_str::<Value>(text.trim()) {
@@ -28,8 +38,8 @@ pub fn error_summary(body: &[u8]) -> Option<String> {
             .find(|l| !l.is_empty())
             .map(str::to_string),
     }?;
-    let message = message.trim();
-    (!message.is_empty()).then(|| truncate(message, ERROR_MESSAGE_MAX).to_string())
+    let message = one_line(&message);
+    (!message.is_empty()).then(|| truncate(&message, ERROR_MESSAGE_MAX).to_string())
 }
 
 /// The message of an error frame, or `None` for anything else. An OpenAI-compatible server can answer
@@ -47,13 +57,16 @@ pub fn in_stream_error(frame: &Value) -> Option<String> {
         },
         other => other.to_string(),
     };
-    Some(truncate(&message, 1024).to_string())
+    Some(truncate(&one_line(&message), 1024).to_string())
 }
 
 /// The message of a `{"detail": …}` error body, the shape Higgsfield answers with: the detail itself when
 /// it is a string; for a list (a refused parameter) each item's field and `msg`; for an object its
 /// `message`. Never the detail as a whole: a validation item also carries the value it refused, which is
 /// part of the client's request, and this line is logged.
+///
+/// The field is named only when its name is a plain word (`field_name`). For a parameter the API does not
+/// know, the item's `loc` ends in the name as the client wrote it, and that is the client's text too.
 fn detail_message(body: &Value) -> Option<String> {
     match body.as_object()?.get("detail")? {
         Value::String(text) => Some(text.clone()),
@@ -66,11 +79,7 @@ fn detail_message(body: &Value) -> Option<String> {
                         .get("loc")
                         .and_then(Value::as_array)
                         .and_then(|loc| loc.last())
-                        .and_then(|last| match last {
-                            Value::String(name) => Some(name.clone()),
-                            Value::Number(index) => Some(index.to_string()),
-                            _ => None,
-                        });
+                        .and_then(field_name);
                     Some(match field {
                         Some(field) => format!("{field}: {message}"),
                         None => message.to_string(),
@@ -83,6 +92,24 @@ fn detail_message(body: &Value) -> Option<String> {
             .get("message")
             .and_then(Value::as_str)
             .map(str::to_string),
+        _ => None,
+    }
+}
+
+/// The last step of a validation item's `loc`, as it is shown: an index, or a name that is a plain word
+/// of at most 64 letters, digits, `_`, `-` and `.`. Anything else is left out, and the message stands
+/// without its field.
+fn field_name(last: &Value) -> Option<String> {
+    match last {
+        Value::Number(index) => Some(index.to_string()),
+        Value::String(name) => {
+            let plain = !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+            plain.then(|| name.clone())
+        }
         _ => None,
     }
 }
@@ -302,6 +329,85 @@ mod tests {
         ] {
             assert_eq!(error_summary(unreadable.as_bytes()), None, "{unreadable}");
         }
+    }
+
+    /// A summary is one line, whoever wrote the text. A validation error for a parameter the API does not
+    /// know names it as the client spelled it, and a client can spell a line break: the name is shown
+    /// only when it is a plain word, and no message brings a line of its own into the log.
+    #[test]
+    fn a_summary_is_one_line_and_names_a_field_only_by_a_plain_word() {
+        let invented = serde_json::json!({"detail": [{
+            "type": "extra_forbidden",
+            "loc": ["body", "k\nFAKE 12:00:00 anthropic claude | prompt=1 gen=1"],
+            "msg": "Extra inputs are not permitted",
+            "input": 1,
+        }]});
+        assert_eq!(
+            error_summary(invented.to_string().as_bytes()).as_deref(),
+            Some("Extra inputs are not permitted"),
+            "the client's spelling of the field is left out"
+        );
+        for (name, shown) in [
+            ("my_param", Some("my_param")),
+            ("image.url", Some("image.url")),
+            ("x-1", Some("x-1")),
+            ("with space", None),
+            ("semi;colon", None),
+            ("\u{1b}[31mred", None),
+            ("", None),
+        ] {
+            let item = serde_json::json!({"detail": [{"loc": ["body", name], "msg": "refused"}]});
+            let expected = match shown {
+                Some(name) => format!("{name}: refused"),
+                None => "refused".to_string(),
+            };
+            assert_eq!(
+                error_summary(item.to_string().as_bytes()).as_deref(),
+                Some(expected.as_str()),
+                "{name:?}"
+            );
+        }
+        let long =
+            serde_json::json!({"detail": [{"loc": ["body", "a".repeat(65)], "msg": "refused"}]});
+        assert_eq!(
+            error_summary(long.to_string().as_bytes()).as_deref(),
+            Some("refused")
+        );
+        // A message with line breaks, a tab and an escape of its own, in each place a message is read.
+        let broken = "first line\r\nsecond\tline\n\n\u{1b}[2Jthird";
+        let one = "first line second line [2Jthird";
+        for body in [
+            serde_json::json!({"error": {"message": broken}}),
+            serde_json::json!({"error": broken}),
+            serde_json::json!({"message": broken}),
+            serde_json::json!({"detail": broken}),
+            serde_json::json!({"detail": {"message": broken}}),
+            serde_json::json!({"detail": [{"msg": broken}]}),
+        ] {
+            assert_eq!(
+                error_summary(body.to_string().as_bytes()).as_deref(),
+                Some(one),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            in_stream_error(&serde_json::json!({"error": {"message": broken}})).as_deref(),
+            Some(one)
+        );
+        assert_eq!(one_line("  a \u{2028} b\u{0}c  "), "a b c");
+        assert_eq!(one_line(" \n\t "), "");
+        // The overflow wording is still read out of a message that came on several lines.
+        let wrapped = "Input does not fit in context length.\nThe input has 359277 tokens,\nbut the context length only supports 262144 tokens.";
+        let summary = error_summary(
+            serde_json::json!({"error": {"message": wrapped}})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            parse_overflow(&summary),
+            Some((Some(359_277), Some(262_144)))
+        );
     }
 
     #[test]
