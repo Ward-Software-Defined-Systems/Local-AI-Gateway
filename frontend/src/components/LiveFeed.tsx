@@ -2,6 +2,7 @@ import { Link } from 'react-router'
 import type { Backend, InflightRequest, ModelInfo, RequestRecord } from '../api/types'
 import { BACKEND_NAMES } from '../api/types'
 import { formatMs, formatTime, formatTps, truncate } from '../lib/format'
+import { isJobRow, jobCanceled, jobFailed, jobState } from '../lib/job'
 import { useLive } from '../store/live'
 
 interface Props {
@@ -26,7 +27,7 @@ function outcomeText(record: RequestRecord): string {
   const o = record.outcome
   switch (o.kind) {
     case 'completed':
-      return record.stop_reason ?? '-'
+      return isJobRow(record) ? jobState(record) : (record.stop_reason ?? '-')
     case 'failed':
       return `${o.source === 'gateway' ? 'gateway' : 'failed'} (HTTP ${o.status})`
     case 'rejected':
@@ -101,7 +102,10 @@ export default function LiveFeed({ rows, inflight, models, showBackend = false, 
             {rows.map((r) => {
               const failed = r.outcome.kind === 'failed' || r.outcome.kind === 'rejected' || r.outcome.kind === 'blocked'
               const aborted = r.outcome.kind === 'client_aborted'
-              const rowClass = failed ? 'text-red-300' : aborted ? 'text-zinc-500 italic' : 'text-zinc-200'
+              // A job's own end is shown like a request's: failed or refused in red, canceled muted.
+              const rowClass = failed || jobFailed(r) ? 'text-red-300' : aborted || jobCanceled(r) ? 'text-zinc-500 italic' : 'text-zinc-200'
+              // A job has no tokens to wait for, so a missing count is a dash, not a question mark.
+              const unknown = isJobRow(r) ? '-' : '?'
               const tok = r.tokens_estimated ? '~' : ''
               const tim = r.timings_estimated ? '~' : ''
               const model = r.model_resolved ?? r.model_requested ?? '?'
@@ -127,8 +131,8 @@ export default function LiveFeed({ rows, inflight, models, showBackend = false, 
                     </>
                   ) : (
                     <>
-                      <td className="py-1 pr-3 text-right tabular-nums">{r.prompt_tokens === null ? '?' : `${tok}${r.prompt_tokens}`}</td>
-                      <td className="py-1 pr-3 text-right tabular-nums">{r.gen_tokens === null ? '?' : `${tok}${r.gen_tokens}`}</td>
+                      <td className="py-1 pr-3 text-right tabular-nums">{r.prompt_tokens === null ? unknown : `${tok}${r.prompt_tokens}`}</td>
+                      <td className="py-1 pr-3 text-right tabular-nums">{r.gen_tokens === null ? unknown : `${tok}${r.gen_tokens}`}</td>
                       <td className="py-1 pr-3 text-right tabular-nums" title={r.timings_estimated ? 'measured by the gateway, not the engine' : undefined}>
                         {r.ttft_ms === null ? '-' : `${tim}${formatMs(r.ttft_ms)}`}
                       </td>

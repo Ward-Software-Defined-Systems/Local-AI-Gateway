@@ -1,11 +1,14 @@
 import { Link } from 'react-router'
 import { BACKEND_NAMES, type RequestSummary } from '../../api/types'
 import { formatBytes, formatInt, formatSeconds, formatTime, truncate } from '../../lib/format'
+import { isJobRow, jobCanceled, jobFailed, jobState } from '../../lib/job'
 
 function outcomeBadge(r: RequestSummary): { text: string; cls: string } {
   const o = r.outcome
   switch (o.kind) {
     case 'completed':
+      // A submitted job shows its own state: the HTTP exchange only accepted it.
+      if (isJobRow(r)) return { text: jobState(r), cls: jobFailed(r) ? 'ink-critical' : r.job_pending || jobCanceled(r) ? 'ink-muted' : 'ink-good' }
       return { text: `${r.status ?? ''} ok`, cls: 'ink-good' }
     case 'failed':
       return { text: `${o.status} ${o.source === 'gateway' ? 'gateway' : 'failed'}`, cls: 'ink-critical' }

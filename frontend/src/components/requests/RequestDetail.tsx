@@ -4,6 +4,7 @@ import { useBody, useRequestDetail } from '../../api/hooks'
 import { BACKEND_NAMES, type RequestDetail as Detail } from '../../api/types'
 import { copyAsCurl } from '../../lib/curl'
 import { formatBytes, formatInt, formatMs, formatSeconds, formatTps, formatUsd } from '../../lib/format'
+import { isJobRow, jobState } from '../../lib/job'
 import BodyView from './BodyView'
 import ChunkTimeline from './ChunkTimeline'
 import FindingsTable from './FindingsTable'
@@ -42,6 +43,7 @@ function Overview({ detail }: { detail: Detail }) {
             ? `blocked by DLP rule ${outcome.rule_id}`
             : 'client aborted'
   const costs = Object.entries(r.hypothetical_cost)
+  const job = isJobRow(r)
   return (
     <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 font-mono text-xs">
       <Row label="id">{r.id}</Row>
@@ -73,15 +75,27 @@ function Overview({ detail }: { detail: Detail }) {
         {r.status ?? '-'} · {outcomeText}
       </Row>
       {r.error_summary && <Row label="error">{r.error_summary}</Row>}
-      <Row label="tokens">
-        {r.tokens_estimated ? '~' : ''}
-        {formatInt(r.prompt_tokens)} prompt / {r.tokens_estimated ? '~' : ''}
-        {formatInt(r.gen_tokens)} generated
-        {r.stop_reason ? ` · stop ${r.stop_reason}` : ''}
-      </Row>
-      <Row label="timings">
-        TTFT {formatMs(r.ttft_ms)} · {formatTps(r.tokens_per_sec)} tok/s{r.timings_estimated ? ' (gateway clock)' : ' (engine)'}
-      </Row>
+      {r.job_id && (
+        <Row label="job">
+          {r.job_id}
+          {job ? ` · ${jobState(r)}` : ''}
+          {job && r.job_pending ? ' (the result arrives when a status read passes through the gateway)' : ''}
+        </Row>
+      )}
+      {/* A job has no tokens and nothing streams: its state is the row above. */}
+      {!job && (
+        <Row label="tokens">
+          {r.tokens_estimated ? '~' : ''}
+          {formatInt(r.prompt_tokens)} prompt / {r.tokens_estimated ? '~' : ''}
+          {formatInt(r.gen_tokens)} generated
+          {r.stop_reason ? ` · stop ${r.stop_reason}` : ''}
+        </Row>
+      )}
+      {!job && (
+        <Row label="timings">
+          TTFT {formatMs(r.ttft_ms)} · {formatTps(r.tokens_per_sec)} tok/s{r.timings_estimated ? ' (gateway clock)' : ' (engine)'}
+        </Row>
+      )}
       <Row label="bytes">
         {formatBytes(r.request_bytes)} in / {formatBytes(r.response_bytes)} out
       </Row>

@@ -23,6 +23,17 @@ const RESERVED: &[&str] = &["requests", "files", "estimate", "models", "v1"];
 /// The longest status word kept from an answer.
 const STATUS_MAX: usize = 32;
 
+/// The longest request id kept: the API's are UUIDs, 36 bytes.
+const JOB_ID_MAX: usize = 128;
+
+/// The statuses that end a request: nothing changes after one of these.
+const TERMINAL: &[&str] = &["completed", "failed", "nsfw", "canceled"];
+
+/// Whether `status` ends a request. `queued`, `in_progress` and any word the API adds later do not.
+pub fn is_terminal(status: &str) -> bool {
+    TERMINAL.contains(&status)
+}
+
 /// The endpoint id a submission's path names: `/xai/grok-imagine-image-2.0` is
 /// `xai/grok-imagine-image-2.0`. An endpoint has at least two segments (a vendor or a family, then the
 /// model), none of them empty, and does not begin with one of the API's own names. The API publishes no
@@ -54,6 +65,8 @@ pub fn endpoint_id(path: &str) -> Option<&str> {
 pub struct JobAnswer {
     /// `queued`, `in_progress`, `completed`, `failed`, `nsfw`, `canceled`, or a word the API adds later.
     pub status: Option<String>,
+    /// The request's id, which its status and cancel paths carry.
+    pub request_id: Option<String>,
 }
 
 impl JobAnswer {
@@ -62,21 +75,37 @@ impl JobAnswer {
         let value: Value = serde_json::from_slice(body).ok()?;
         let object = value.as_object()?;
         Some(JobAnswer {
-            status: object.get("status").and_then(status_word),
+            status: object
+                .get("status")
+                .and_then(Value::as_str)
+                .and_then(|s| word(s, STATUS_MAX)),
+            request_id: object
+                .get("request_id")
+                .and_then(Value::as_str)
+                .and_then(job_id),
         })
+    }
+
+    /// The answer names a request that has not ended: its result is still to come, on a status read.
+    pub fn is_pending(&self) -> bool {
+        self.request_id.is_some() && !self.status.as_deref().is_some_and(is_terminal)
     }
 }
 
-/// A status as it is kept and shown: a short word of letters, digits, `_` and `-`. Anything else in that
-/// field is not a status.
-fn status_word(value: &Value) -> Option<String> {
-    let word = value.as_str()?;
-    let plain = !word.is_empty()
-        && word.len() <= STATUS_MAX
-        && word
+/// A request id as it is kept and matched against a status path: one plain word.
+pub fn job_id(id: &str) -> Option<String> {
+    word(id, JOB_ID_MAX)
+}
+
+/// A value kept and shown as it is: a word of letters, digits, `_` and `-`, at most `max` bytes. Anything
+/// else in such a field is not what the field is for.
+fn word(value: &str, max: usize) -> Option<String> {
+    let plain = !value.is_empty()
+        && value.len() <= max
+        && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    plain.then(|| word.to_string())
+    plain.then(|| value.to_string())
 }
 
 #[cfg(test)]
@@ -158,5 +187,51 @@ mod tests {
         assert_eq!(JobAnswer::read(b"[]"), None);
         assert_eq!(JobAnswer::read(b"not json"), None);
         assert_eq!(JobAnswer::read(b""), None);
+    }
+
+    /// A receipt names a job that is pending until a status says it ended. An id that is not one plain
+    /// word is not kept: it is matched against a path segment later.
+    #[test]
+    fn an_answer_names_its_job_and_whether_it_is_still_to_end() {
+        let read = |body: &str| JobAnswer::read(body.as_bytes()).unwrap();
+        let receipt =
+            read(r#"{"status":"queued","request_id":"6f1c9a52-3d1e-4c0b-9a57-2f0e8d7b4c11"}"#);
+        assert_eq!(
+            receipt.request_id.as_deref(),
+            Some("6f1c9a52-3d1e-4c0b-9a57-2f0e8d7b4c11")
+        );
+        assert!(receipt.is_pending());
+        assert!(read(r#"{"status":"in_progress","request_id":"r1"}"#).is_pending());
+        assert!(
+            read(r#"{"status":"warming_up","request_id":"r1"}"#).is_pending(),
+            "a word the API adds later does not end a request"
+        );
+        assert!(
+            read(r#"{"request_id":"r1"}"#).is_pending(),
+            "a receipt without a status is still a job"
+        );
+        for word in ["completed", "failed", "nsfw", "canceled"] {
+            assert!(is_terminal(word));
+            let body = format!(r#"{{"status":"{word}","request_id":"r1"}}"#);
+            assert!(!read(&body).is_pending(), "{word}");
+        }
+        assert!(!is_terminal("queued"));
+        assert!(!is_terminal("in_progress"));
+        assert!(!is_terminal("Completed"), "the API's words are lower case");
+        assert!(
+            !read(r#"{"status":"queued"}"#).is_pending(),
+            "no id, no job to follow"
+        );
+        for id in ["a b", "a/b", "../x", "", "r\n1"] {
+            let body = serde_json::json!({"status": "queued", "request_id": id}).to_string();
+            assert_eq!(read(&body).request_id, None, "{id:?}");
+            assert_eq!(job_id(id), None, "{id:?}");
+        }
+        assert_eq!(
+            job_id(&"x".repeat(JOB_ID_MAX)),
+            Some("x".repeat(JOB_ID_MAX))
+        );
+        assert_eq!(job_id(&"x".repeat(JOB_ID_MAX + 1)), None);
+        assert_eq!(read(r#"{"request_id":7}"#).request_id, None);
     }
 }

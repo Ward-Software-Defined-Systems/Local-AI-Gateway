@@ -69,6 +69,8 @@ fn record(
         hypothetical_cost: BTreeMap::from([("claude-fable-5-1".to_string(), 0.00036)]),
         actual_cost_usd: None,
         routed_by: None,
+        job_id: None,
+        job_pending: false,
     }
 }
 
@@ -236,6 +238,110 @@ async fn the_routing_decision_and_real_cost_round_trip() {
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].record.routed_by.as_deref(), Some("alias"));
     assert_eq!(page.items[0].record.actual_cost_usd, Some(0.0123));
+}
+
+/// A Higgsfield submission as the pipeline records it: a generation whose model is its endpoint and whose
+/// answer named a job that is still to end. No tokens, no cost yet.
+fn higgsfield_submission(session_id: i64, job: &str, ended_ago_ms: i64) -> RequestRecord {
+    let mut rec = record(
+        session_id,
+        Backend::Higgsfield,
+        ApiFormat::HiggsfieldGenerate,
+        Outcome::Completed,
+        ended_ago_ms,
+    );
+    rec.is_cloud = true;
+    rec.streamed = false;
+    rec.path = "/higgsfield/z-image/turbo".into();
+    rec.model_requested = Some("z-image/turbo".into());
+    rec.model_resolved = Some("z-image/turbo".into());
+    rec.prompt_tokens = None;
+    rec.gen_tokens = None;
+    rec.tokens_per_sec = None;
+    rec.ttft_ms = None;
+    rec.first_byte_at = None;
+    rec.stop_reason = Some("queued".into());
+    rec.hypothetical_cost = BTreeMap::new();
+    rec.routed_by = Some("prefix".into());
+    rec.job_id = Some(job.to_string());
+    rec.job_pending = true;
+    rec
+}
+
+#[tokio::test]
+async fn a_job_and_its_pending_mark_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&temp_db_path(&dir)).await.unwrap();
+    let session = store.writer.start_session("0.1.0-test").await.unwrap();
+    let job = "6f1c9a52-3d1e-4c0b-9a57-2f0e8d7b4c11";
+    let submission = higgsfield_submission(session, job, 10);
+    // A status read about the same job: a passthrough row that names it and owns nothing.
+    let mut poll = record(
+        session,
+        Backend::Higgsfield,
+        ApiFormat::Passthrough,
+        Outcome::Completed,
+        5,
+    );
+    poll.method = "GET".into();
+    poll.path = format!("/higgsfield/requests/{job}/status");
+    poll.job_id = Some(job.to_string());
+    let plain = record(
+        session,
+        Backend::Ollama,
+        ApiFormat::OllamaNative,
+        Outcome::Completed,
+        1,
+    );
+    for rec in [&submission, &poll, &plain] {
+        store
+            .writer
+            .persist_request(rec.clone(), Vec::new(), Vec::new())
+            .await
+            .unwrap();
+    }
+    for rec in [&submission, &poll, &plain] {
+        let id = rec.id;
+        let detail = store
+            .reads
+            .run(move |c| read::get_request(c, id))
+            .await
+            .unwrap()
+            .expect("stored");
+        assert_eq!(&detail.record, rec);
+    }
+    let page = store
+        .reads
+        .run(|c| {
+            read::list_requests(
+                c,
+                &RequestFilter {
+                    backend: Some(Backend::Higgsfield),
+                    limit: 10,
+                    ..RequestFilter::default()
+                },
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1, "the status read is a passthrough row");
+    let listed = &page.items[0].record;
+    assert_eq!(listed.job_id.as_deref(), Some(job));
+    assert!(listed.job_pending);
+    assert_eq!(listed.stop_reason.as_deref(), Some("queued"));
+    // The cloud's figures count the generation, as a request with no tokens and no rate yet.
+    let from = Utc::now() - Duration::hours(1);
+    let to = Utc::now() + Duration::hours(1);
+    let spend = store
+        .reads
+        .run(move |c| read::cloud_spend(c, from, to))
+        .await
+        .unwrap();
+    assert_eq!(spend.len(), 1, "{spend:?}");
+    assert_eq!(spend[0].backend, Backend::Higgsfield);
+    assert_eq!((spend[0].requests, spend[0].unpriced), (1, 1));
+    assert_eq!((spend[0].prompt_tokens, spend[0].gen_tokens), (0, 0));
+    assert_eq!(spend[0].spend_usd, 0.0);
 }
 
 fn body(request_id: Uuid, direction: Direction, text: &str) -> Body {

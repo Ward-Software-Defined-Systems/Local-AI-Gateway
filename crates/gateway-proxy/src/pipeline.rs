@@ -1035,6 +1035,9 @@ impl Finisher {
             max_severity: findings.iter().map(|f| f.severity).max(),
             hypothetical_cost,
             actual_cost_usd,
+            // A receipt for a job (Higgsfield): the result arrives on a later request.
+            job_id: parsed.job_id,
+            job_pending: parsed.job_pending,
             ..base_record(&st, &meta, kind)
         };
         complete(&st, record, bodies, findings).await;
@@ -1084,6 +1087,8 @@ fn base_record(st: &ProxyState, meta: &RequestMeta, kind: RequestKind) -> Reques
         hypothetical_cost: Default::default(),
         actual_cost_usd: None,
         routed_by: Some(meta.routed_by.as_str().to_string()),
+        job_id: None,
+        job_pending: false,
     }
 }
 

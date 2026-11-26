@@ -269,6 +269,10 @@ async fn the_prefix_reaches_higgsfield_with_the_clients_own_key() {
     assert_eq!(record.ttft_ms, None);
     assert_eq!(record.actual_cost_usd, None);
     assert!(record.hypothetical_cost.is_empty());
+
+    // The receipt named a job, and the job is still to end.
+    assert_eq!(record.job_id.as_deref(), Some(JOB));
+    assert!(record.job_pending);
 }
 
 /// A secret in a prompt is refused before anything is sent, in the shape Higgsfield's own errors take, so
@@ -312,6 +316,8 @@ async fn a_generation_carrying_a_secret_is_blocked_in_higgsfields_error_shape() 
         record.model_requested.as_deref(),
         Some("xai/grok-imagine-image-2.0")
     );
+    assert_eq!(record.job_id, None, "nothing was submitted");
+    assert!(!record.job_pending);
     assert!(fx.higgsfield.calls().is_empty(), "nothing left the machine");
 }
 
@@ -352,6 +358,8 @@ async fn a_refused_generation_is_recorded_with_higgsfields_message() {
         Some("resolution: Input should be '1k' or '2k'")
     );
     assert_eq!(record.stop_reason, None);
+    assert_eq!(record.job_id, None, "a refused submission is no job");
+    assert!(!record.job_pending);
 
     fx.higgsfield.refuse_next(
         StatusCode::UNAUTHORIZED,

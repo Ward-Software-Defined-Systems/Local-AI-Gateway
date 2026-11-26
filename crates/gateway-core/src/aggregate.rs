@@ -269,6 +269,8 @@ mod tests {
             hypothetical_cost: BTreeMap::new(),
             actual_cost_usd: None,
             routed_by: None,
+            job_id: None,
+            job_pending: false,
         }
     }
 

@@ -208,10 +208,19 @@ ALTER TABLE request_records ADD COLUMN actual_cost_usd REAL;
 ALTER TABLE request_records ADD COLUMN routed_by TEXT;
 "#;
 
-/// Every version in order. A new version is a new entry; existing entries are frozen.
-pub const MIGRATIONS: &[(u32, &str)] = &[(1, V1), (2, V2)];
+/// v3: jobs. A request to an asynchronous API (Higgsfield) submits a job whose result arrives on a later
+/// request; `job_id` is the provider's id for it, on the submission's row and on the rows of the calls
+/// that ask about it, and `job_pending` marks a submission whose job has not been seen to finish.
+const V3: &str = r#"
+ALTER TABLE request_records ADD COLUMN job_id TEXT;
+ALTER TABLE request_records ADD COLUMN job_pending INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_req_job ON request_records(backend, job_id) WHERE job_id IS NOT NULL;
+"#;
 
-pub const CURRENT_VERSION: u32 = 2;
+/// Every version in order. A new version is a new entry; existing entries are frozen.
+pub const MIGRATIONS: &[(u32, &str)] = &[(1, V1), (2, V2), (3, V3)];
+
+pub const CURRENT_VERSION: u32 = 3;
 
 /// Per-connection pragmas. `auto_vacuum` only takes effect on a database that has no tables yet, which
 /// is exactly the first open; later it is a no-op. The pragmas run outside any transaction, as
@@ -385,6 +394,57 @@ mod tests {
             )
             .unwrap();
         assert_eq!((cost, routed), (None, None));
+    }
+
+    /// A file from before jobs (v2) gains the two job columns and their index; its rows name no job and
+    /// are not pending, and read back through the record mapping.
+    #[test]
+    fn a_v2_file_migrates_to_v3_and_old_rows_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = temp_db_path(&dir);
+        let mut conn = Connection::open(&path).unwrap();
+        configure(&conn).unwrap();
+        conn.execute_batch(V1).unwrap();
+        conn.execute_batch(V2).unwrap();
+        conn.execute_batch(
+            "INSERT INTO schema_version (version, applied_at) VALUES (1, 0), (2, 0);
+             INSERT INTO sessions (id, started_at, app_version) VALUES (1, 0, '0.1.0');
+             INSERT INTO request_records (id, session_id, backend, listener, kind, client_ip, method, path, api_format,
+                streamed, is_cloud, started_at, ended_at, outcome, total_ms, request_bytes, response_bytes,
+                request_headers, response_headers, actual_cost_usd, routed_by)
+             VALUES ('018f6b0c-0000-7000-8000-000000000001', 1, 'gemini', 'l', 'http', 'c', 'POST',
+                '/v1beta/interactions', 'gemini_interactions', 0, 1, 1, 2, 'completed', 1.0, 0, 0, '[]', '[]',
+                0.07, 'prefix');",
+        )
+        .unwrap();
+        assert!(!has_column(&conn, "request_records", "job_id"));
+        assert_eq!(current_version(&conn).unwrap(), 2);
+        migrate(&mut conn).unwrap();
+        assert_eq!(versions(&conn), all_versions());
+        assert!(has_column(&conn, "request_records", "job_id"));
+        assert!(has_column(&conn, "request_records", "job_pending"));
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_req_job'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1);
+        let record = conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM request_records",
+                    crate::store::rows::RECORD_COLUMNS
+                ),
+                [],
+                |row| crate::store::rows::map_record(row, true),
+            )
+            .unwrap();
+        assert_eq!(record.job_id, None);
+        assert!(!record.job_pending);
+        assert_eq!(record.actual_cost_usd, Some(0.07));
+        assert_eq!(record.routed_by.as_deref(), Some("prefix"));
     }
 
     #[test]

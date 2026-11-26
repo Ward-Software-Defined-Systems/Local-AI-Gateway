@@ -74,6 +74,10 @@ export interface RequestRecord {
   actual_cost_usd: number | null
   /** How the backend was chosen: `listener` on a per-backend listener, the unified listener's reason otherwise. */
   routed_by: string | null
+  /** The provider's id for the job this request submitted or asked about: a Higgsfield request id. */
+  job_id: string | null
+  /** This request submitted a job that has not been seen to finish. */
+  job_pending: boolean
 }
 
 export interface RequestSummary extends RequestRecord {

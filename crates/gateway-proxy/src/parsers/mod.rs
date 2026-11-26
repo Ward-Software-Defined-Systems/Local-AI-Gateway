@@ -76,6 +76,10 @@ pub struct Parsed {
     pub is_load_or_unload: bool,
     pub text: String,
     pub text_truncated: bool,
+    /// The provider's id for the job the request submitted, when the answer is a receipt for one.
+    pub job_id: Option<String>,
+    /// That job had not finished when the answer was written.
+    pub job_pending: bool,
 }
 
 impl Parsed {

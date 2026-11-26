@@ -1,7 +1,8 @@
 //! Higgsfield's answer to a generation submission: one small JSON object, a receipt rather than a result
 //! (`{"status": "queued", "request_id": "…", "status_url": "…", "cancel_url": "…"}`). There are no tokens
 //! and no reply text in it; the status is kept as the stop reason, which is where a generation's state is
-//! shown. The result arrives later on the request's status URL.
+//! shown, and the request id as the record's job, pending until a status says it ended. The result
+//! arrives later on the request's status URL.
 
 use super::{Parsed, StreamParser, WallClock};
 use crate::higgsfield::JobAnswer;
@@ -45,7 +46,9 @@ impl StreamParser for SubmitParser {
         let answer = JobAnswer::read(&self.buf)?;
         Some(
             Parsed {
+                job_pending: answer.is_pending(),
                 stop_reason: answer.status,
+                job_id: answer.request_id,
                 ..Default::default()
             }
             .with_wall_timings(wall, false),
@@ -72,6 +75,11 @@ mod tests {
             assert_eq!(parsed.prompt_tokens, None);
             assert_eq!(parsed.gen_tokens, None);
             assert_eq!(parsed.tokens_per_sec, None);
+            assert_eq!(
+                parsed.job_id.as_deref(),
+                Some("6f1c9a52-3d1e-4c0b-9a57-2f0e8d7b4c11")
+            );
+            assert!(parsed.job_pending, "queued: the result is still to come");
             assert_eq!(parsed.ttft_ms, None, "nothing streams");
             assert_eq!(parsed.model, None, "the model is the request's path");
             assert_eq!(parsed.in_stream_error, None);
@@ -88,6 +96,17 @@ mod tests {
         assert!(parse_all(Box::new(SubmitParser::new()), b"[1,2]", 5).is_none());
         let unknown = parse_all(Box::new(SubmitParser::new()), br#"{"ok":true}"#, 5).unwrap();
         assert_eq!(unknown.stop_reason, None, "an object without a status");
+        assert_eq!(unknown.job_id, None);
+        assert!(!unknown.job_pending, "no job was named");
+        // A repeated submission can be answered with a request that has already ended.
+        let ended = parse_all(
+            Box::new(SubmitParser::new()),
+            br#"{"status":"completed","request_id":"r1"}"#,
+            5,
+        )
+        .unwrap();
+        assert_eq!(ended.job_id.as_deref(), Some("r1"));
+        assert!(!ended.job_pending);
         let mut big = br#"{"status":"queued","pad":""#.to_vec();
         big.extend(std::iter::repeat_n(b'x', RECEIPT_CAP));
         big.extend_from_slice(br#""}"#);

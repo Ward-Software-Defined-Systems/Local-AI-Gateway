@@ -673,6 +673,14 @@ pub struct RequestRecord {
     /// reason (`alias`, `model_list`, `provider_prefix`, `route`, `model_pattern`, `header`, `default`,
     /// `prefix`, `path`).
     pub routed_by: Option<String>,
+    /// The provider's id for the job this request submitted or asked about: a Higgsfield request id. A
+    /// request to a language model has none.
+    #[serde(default)]
+    pub job_id: Option<String>,
+    /// This request submitted a job that has not been seen to finish. The result of such a job arrives
+    /// on a later request, a read of its status.
+    #[serde(default)]
+    pub job_pending: bool,
 }
 
 impl RequestRecord {
