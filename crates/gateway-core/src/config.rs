@@ -181,6 +181,7 @@ struct BackendPatch {
     record_passthrough: Option<bool>,
     rewrite_include_usage: Option<bool>,
     rewrite_job_urls: Option<bool>,
+    estimate_cost: Option<bool>,
     tls: Option<TlsMode>,
     poll_interval_secs: Option<u64>,
     lms_bin: Option<PathBuf>,
@@ -219,6 +220,11 @@ pub struct BackendConfig {
     /// origin to the address the client used, so a client that follows them keeps asking the gateway.
     /// It is the one change the gateway makes to a response body.
     pub rewrite_job_urls: bool,
+    /// Higgsfield only: after it accepts a generation, ask its estimate endpoint what that request
+    /// costs and record the answer as the request's cost. Its answers carry no cost and it publishes no
+    /// price list, so this is the one source there is. It is one more request to Higgsfield, with the
+    /// client's own credential and the same body, that the client did not make.
+    pub estimate_cost: bool,
     /// HTTPS on this backend's own listeners; `off` by default (see `TlsMode`).
     pub tls: TlsMode,
     /// Local backends only: seconds between model-list polls. Cloud providers are not polled.
@@ -255,6 +261,7 @@ impl BackendConfig {
             record_passthrough: true,
             rewrite_include_usage,
             rewrite_job_urls: backend == Backend::Higgsfield,
+            estimate_cost: backend == Backend::Higgsfield,
             tls: TlsMode::Off,
             poll_interval_secs: 2,
             lms_bin: None,
@@ -283,6 +290,9 @@ impl BackendConfig {
         }
         if let Some(v) = patch.rewrite_job_urls {
             self.rewrite_job_urls = v;
+        }
+        if let Some(v) = patch.estimate_cost {
+            self.estimate_cost = v;
         }
         if let Some(v) = patch.tls {
             self.tls = v;
@@ -713,6 +723,11 @@ impl Config {
             if backend != Backend::Higgsfield && cfg.rewrite_job_urls {
                 issues.push(Issue::warning(format!(
                     "{key}.rewrite_job_urls only applies to Higgsfield and is ignored"
+                )));
+            }
+            if backend != Backend::Higgsfield && cfg.estimate_cost {
+                issues.push(Issue::warning(format!(
+                    "{key}.estimate_cost only applies to Higgsfield and is ignored"
                 )));
             }
             if !cfg.enabled {
@@ -1249,29 +1264,42 @@ mod tests {
         );
     }
 
-    /// Higgsfield's own switch: on for it by default, off and ignored (with a warning) elsewhere.
+    /// Higgsfield's own switches: on for it by default, off and ignored (with a warning) elsewhere.
     #[test]
-    fn the_job_url_rewrite_is_higgsfields_alone() {
+    fn the_job_url_rewrite_and_the_cost_estimate_are_higgsfields_alone() {
         let cfg = Config::default();
         for (backend, b) in cfg.backends.iter() {
             assert_eq!(
-                b.rewrite_job_urls,
-                backend == Backend::Higgsfield,
+                (b.rewrite_job_urls, b.estimate_cost),
+                (
+                    backend == Backend::Higgsfield,
+                    backend == Backend::Higgsfield
+                ),
                 "{backend}"
             );
         }
-        let cfg = Config::parse("[backends.higgsfield]\nrewrite_job_urls = false\n").unwrap();
+        let cfg = Config::parse(
+            "[backends.higgsfield]\nrewrite_job_urls = false\nestimate_cost = false\n",
+        )
+        .unwrap();
         assert!(!cfg.backends.higgsfield.rewrite_job_urls);
+        assert!(!cfg.backends.higgsfield.estimate_cost);
         assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
-        let cfg = Config::parse("[backends.gemini]\nrewrite_job_urls = true\n").unwrap();
+        let cfg =
+            Config::parse("[backends.gemini]\nrewrite_job_urls = true\nestimate_cost = true\n")
+                .unwrap();
         let issues = cfg.validate();
-        assert!(errors(&cfg).is_empty(), "a warning, not an error");
-        assert!(
-            issues.iter().any(|i| i.level == IssueLevel::Warning
-                && i.message
-                    == "backends.gemini.rewrite_job_urls only applies to Higgsfield and is ignored"),
-            "{issues:?}"
-        );
+        assert!(errors(&cfg).is_empty(), "warnings, not errors");
+        for key in ["rewrite_job_urls", "estimate_cost"] {
+            let message =
+                format!("backends.gemini.{key} only applies to Higgsfield and is ignored");
+            assert!(
+                issues
+                    .iter()
+                    .any(|i| i.level == IssueLevel::Warning && i.message == message),
+                "{key}: {issues:?}"
+            );
+        }
     }
 
     #[test]

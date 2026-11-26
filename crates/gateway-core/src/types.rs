@@ -672,7 +672,9 @@ pub struct RequestRecord {
     /// Frontier model key → total USD at the prices in force when the record was written.
     pub hypothetical_cost: BTreeMap<String, f64>,
     /// What a completed request to a cloud provider cost at that provider's list price, when the model is
-    /// priced and both token counts are known. Local requests have none.
+    /// priced and both token counts are known. Local requests have none. A Higgsfield generation has no
+    /// tokens: its cost is what Higgsfield's estimate endpoint said the request costs, set after the
+    /// record is written, and zero once the job ends without being charged.
     pub actual_cost_usd: Option<f64>,
     /// How the backend was chosen: `listener` on a per-backend listener, otherwise the unified listener's
     /// reason (`alias`, `model_list`, `provider_prefix`, `route`, `model_pattern`, `header`, `default`,

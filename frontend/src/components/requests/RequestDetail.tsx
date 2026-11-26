@@ -4,7 +4,7 @@ import { useBody, useRequestDetail } from '../../api/hooks'
 import { BACKEND_NAMES, type RequestDetail as Detail } from '../../api/types'
 import { copyAsCurl } from '../../lib/curl'
 import { formatBytes, formatInt, formatMs, formatSeconds, formatTps, formatUsd } from '../../lib/format'
-import { isJobRow, jobState } from '../../lib/job'
+import { isJobRow, jobCostNote, jobState } from '../../lib/job'
 import BodyView from './BodyView'
 import ChunkTimeline from './ChunkTimeline'
 import FindingsTable from './FindingsTable'
@@ -99,7 +99,11 @@ function Overview({ detail }: { detail: Detail }) {
       <Row label="bytes">
         {formatBytes(r.request_bytes)} in / {formatBytes(r.response_bytes)} out
       </Row>
-      {r.actual_cost_usd !== null && <Row label="cost">{formatUsd(r.actual_cost_usd)} at the provider's list price</Row>}
+      {r.actual_cost_usd !== null && (
+        <Row label="cost">
+          {formatUsd(r.actual_cost_usd)} {job ? jobCostNote(r) : "at the provider's list price"}
+        </Row>
+      )}
       {costs.length > 0 && (
         <Row label="hypothetical cost">
           {costs.map(([k, v]) => `${k} ${formatUsd(v)}`).join(' · ')}

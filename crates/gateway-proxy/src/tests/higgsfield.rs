@@ -40,6 +40,8 @@ struct Higgsfield {
     statuses: Arc<Mutex<VecDeque<&'static str>>>,
     scripted: Arc<Mutex<Option<(StatusCode, Value)>>>,
     started: Arc<AtomicBool>,
+    /// What an estimate is answered with instead of the price, when set.
+    estimate: Arc<Mutex<Option<(StatusCode, Value)>>>,
 }
 
 impl Higgsfield {
@@ -90,7 +92,10 @@ impl Higgsfield {
                 json!({"detail": "The request has already started and can no longer be canceled"}),
             ),
             ("POST", ["requests", _, "cancel"]) => StatusCode::ACCEPTED.into_response(),
-            ("POST", ["estimate", _, ..]) => answer(StatusCode::OK, json!({"usd": "0.0125"})),
+            ("POST", ["estimate", _, ..]) => match self.estimate.lock().unwrap().clone() {
+                Some((status, body)) => answer(status, body),
+                None => answer(StatusCode::OK, json!({"usd": "0.0125"})),
+            },
             ("POST", ["files", "generate-upload-url"]) => answer(
                 StatusCode::OK,
                 json!({
@@ -128,6 +133,14 @@ impl Higgsfield {
 
     fn calls(&self) -> Vec<Call> {
         self.calls.lock().unwrap().clone()
+    }
+
+    /// The estimate calls the mock was sent.
+    fn estimates(&self) -> Vec<Call> {
+        self.calls()
+            .into_iter()
+            .filter(|call| call.path.starts_with("/estimate/"))
+            .collect()
     }
 
     fn last(&self) -> Call {
@@ -214,6 +227,15 @@ async fn stored(opts: Options) -> (Fixture, Store, tempfile::TempDir) {
     })
     .await;
     (fx, store, dir)
+}
+
+/// The switches of a test that is about the job and not its price: no estimate is asked, so the only
+/// changes to a row are the job's own.
+fn unpriced() -> Options {
+    Options {
+        estimate_cost: false,
+        ..Default::default()
+    }
 }
 
 /// The next change to a row already written, within five seconds.
@@ -880,7 +902,7 @@ async fn the_stored_answer_is_the_one_the_client_received() {
 /// passthrough row that names the job.
 #[tokio::test]
 async fn a_job_is_followed_from_its_receipt_to_its_end() {
-    let (mut fx, store, _dir) = stored(Options::default()).await;
+    let (mut fx, store, _dir) = stored(unpriced()).await;
     fx.higgsfield
         .will_say(&["queued", "in_progress", "in_progress", "completed"]);
     let submission = fx.submit().await;
@@ -990,7 +1012,7 @@ async fn a_job_is_followed_from_its_receipt_to_its_end() {
 #[tokio::test]
 async fn a_job_that_fails_ends_its_row_with_the_reason_and_no_cost() {
     for (status, reason) in [("failed", Some("Generation failed")), ("nsfw", None)] {
-        let (mut fx, _store, _dir) = stored(Options::default()).await;
+        let (mut fx, _store, _dir) = stored(unpriced()).await;
         fx.higgsfield.will_say(&[status]);
         let submission = fx.submit().await;
         let (answer, _) = fx.poll().await;
@@ -1014,7 +1036,7 @@ async fn a_job_that_fails_ends_its_row_with_the_reason_and_no_cost() {
 /// nothing, and reaches the client with Higgsfield's words.
 #[tokio::test]
 async fn an_accepted_cancel_ends_the_job_and_a_refused_one_does_not() {
-    let (mut fx, _store, _dir) = stored(Options::default()).await;
+    let (mut fx, _store, _dir) = stored(unpriced()).await;
     let submission = fx.submit().await;
     fx.higgsfield.started.store(true, Ordering::SeqCst);
     let cancel = format!("{}/higgsfield/requests/{JOB}/cancel", fx.proxy.url);
@@ -1084,7 +1106,7 @@ async fn a_job_is_followed_without_passthrough_rows_or_stored_bodies() {
     let (mut fx, store, _dir) = stored(Options {
         record_passthrough: false,
         capture_bodies: false,
-        ..Default::default()
+        ..unpriced()
     })
     .await;
     let submission = fx.submit().await;
@@ -1123,7 +1145,7 @@ async fn a_job_is_followed_without_passthrough_rows_or_stored_bodies() {
 /// a cancel that carries a body, which is scanned like any body bound for a provider instead.
 #[tokio::test]
 async fn an_answer_that_says_nothing_of_the_job_changes_no_row() {
-    let (mut fx, _store, _dir) = stored(Options::default()).await;
+    let (mut fx, _store, _dir) = stored(unpriced()).await;
     let _ = fx.submit().await;
     let resp = fx
         .get("/higgsfield/requests/another-request/status")
@@ -1181,4 +1203,235 @@ async fn without_a_store_status_reads_are_forwarded_and_nothing_is_followed() {
     assert_eq!(read.routed_by.as_deref(), Some("listener"));
     assert_eq!(read.job_id.as_deref(), Some(JOB));
     assert!(no_update_within(&mut fx.updates, Duration::from_millis(200)).await);
+}
+
+/// Higgsfield's answers carry no cost. Once it has accepted a generation the gateway asks its estimate
+/// endpoint what that request costs, with the same parameters and the client's own credential, and the
+/// row takes the answer. The job's end keeps it when the request completed.
+#[tokio::test]
+async fn an_accepted_generation_is_priced_by_higgsfields_estimate() {
+    let (mut fx, _store, _dir) = stored(Options::default()).await;
+    let resp = fx
+        .post(
+            "/higgsfield/z-image/turbo?hf_webhook=https%3A%2F%2Fexample.com%2Fhook",
+            r#"{"prompt":"a lighthouse","resolution":"2k"}"#,
+        )
+        .header("idempotency-key", "one-per-call")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let _ = resp.text().await.unwrap();
+    let submission = next_record(&mut fx.proxy.events).await;
+    assert_eq!(
+        submission.actual_cost_usd, None,
+        "the record is written before the price is known"
+    );
+
+    let (row, change) = next_update(&mut fx.updates).await;
+    assert_eq!(change, RecordChange::Cost);
+    assert_eq!(row.id, submission.id);
+    assert_eq!(row.actual_cost_usd, Some(0.0125));
+    assert!(row.job_pending, "the price says nothing of the job");
+    assert_eq!(row.stop_reason.as_deref(), Some("queued"));
+
+    let estimates = fx.higgsfield.estimates();
+    assert_eq!(estimates.len(), 1, "one question for one generation");
+    let asked = &estimates[0];
+    assert_eq!(asked.method, "POST");
+    assert_eq!(
+        asked.path, "/estimate/z-image/turbo",
+        "the model's endpoint under /estimate, without the submission's query"
+    );
+    assert_eq!(asked.headers.get(header::AUTHORIZATION).unwrap(), KEY);
+    assert_eq!(
+        asked.headers.get(header::CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    assert!(
+        !asked.headers.contains_key("idempotency-key"),
+        "an estimate submits nothing"
+    );
+    assert_eq!(asked.body, r#"{"prompt":"a lighthouse","resolution":"2k"}"#);
+    assert!(
+        no_record_within(&mut fx.proxy.events, Duration::from_millis(200)).await,
+        "the gateway's own question is no client's request"
+    );
+
+    let (answer, _) = fx.poll().await;
+    assert_eq!(answer["status"], "completed");
+    let (row, change) = next_update(&mut fx.updates).await;
+    assert_eq!(change, RecordChange::JobFinished);
+    assert_eq!(
+        row.actual_cost_usd,
+        Some(0.0125),
+        "a request that completed is charged"
+    );
+    assert_eq!(fx.higgsfield.estimates().len(), 1);
+}
+
+/// A request that fails, is refused or is canceled is not charged: the estimate it was given is undone.
+#[tokio::test]
+async fn a_generation_that_does_not_complete_costs_nothing_whatever_was_estimated() {
+    let (mut fx, _store, _dir) = stored(Options::default()).await;
+    fx.higgsfield.will_say(&["nsfw"]);
+    let submission = fx.submit().await;
+    let (row, change) = next_update(&mut fx.updates).await;
+    assert_eq!(
+        (change, row.actual_cost_usd),
+        (RecordChange::Cost, Some(0.0125))
+    );
+    let _ = fx.poll().await;
+    let (row, change) = next_update(&mut fx.updates).await;
+    assert_eq!(change, RecordChange::JobFinished);
+    assert_eq!(row.id, submission.id);
+    assert_eq!(row.stop_reason.as_deref(), Some("nsfw"));
+    assert_eq!(row.actual_cost_usd, Some(0.0));
+}
+
+/// The legacy credential pair asks with itself, and a listener of Higgsfield's own asks the same
+/// question without a prefix to strip.
+#[tokio::test]
+async fn the_estimate_is_asked_with_whichever_credential_the_client_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = gateway_core::store::open(&dir.path().join("t.db"))
+        .await
+        .unwrap();
+    let session_id = store.writer.start_session("test").await.unwrap();
+    let mut fx = own_listener(Options {
+        store: Some(store.writer.clone()),
+        session_id,
+        ..Default::default()
+    })
+    .await;
+    let resp = fx
+        .client
+        .post(format!("{}/higgsfield-ai/soul/v2/standard", fx.proxy.url))
+        .header("hf-api-key", "key-id")
+        .header("hf-secret", "key-secret")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(r#"{"prompt":"a portrait","batch_size":4}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let _ = resp.text().await.unwrap();
+    let submission = next_record(&mut fx.proxy.events).await;
+    assert!(
+        submission
+            .request_headers
+            .iter()
+            .filter(|(name, _)| name == "hf-api-key" || name == "hf-secret")
+            .all(|(_, value)| value == "[REDACTED]"),
+        "{:?}",
+        submission.request_headers
+    );
+    let (row, _) = next_update(&mut fx.updates).await;
+    assert_eq!(row.actual_cost_usd, Some(0.0125));
+    let asked = &fx.higgsfield.estimates()[0];
+    assert_eq!(asked.path, "/estimate/higgsfield-ai/soul/v2/standard");
+    assert_eq!(asked.headers.get("hf-api-key").unwrap(), "key-id");
+    assert_eq!(asked.headers.get("hf-secret").unwrap(), "key-secret");
+    assert!(!asked.headers.contains_key(header::AUTHORIZATION));
+    assert_eq!(asked.body, r#"{"prompt":"a portrait","batch_size":4}"#);
+}
+
+/// Nothing is asked when the switch is off, when the request never reached Higgsfield, or when Higgsfield
+/// refused it: there is no generation to price.
+#[tokio::test]
+async fn no_estimate_is_asked_for_a_generation_that_was_not_accepted_or_with_the_switch_off() {
+    let (mut fx, _store, _dir) = stored(Options {
+        scanner: Some(Arc::new(BlockAkia {
+            calls: AtomicUsize::new(0),
+        })),
+        ..Default::default()
+    })
+    .await;
+    let resp = fx
+        .post(
+            "/higgsfield/z-image/turbo",
+            r#"{"prompt":"a poster that reads AKIAIOSFODNN7EXAMPLE"}"#,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let _ = next_record(&mut fx.proxy.events).await;
+    fx.higgsfield.answer_next(
+        StatusCode::FORBIDDEN,
+        json!({"detail": "Insufficient balance"}),
+    );
+    let resp = fx
+        .post("/higgsfield/z-image/turbo", r#"{"prompt":"x"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let refused = next_record(&mut fx.proxy.events).await;
+    assert_eq!(
+        refused.error_summary.as_deref(),
+        Some("Insufficient balance")
+    );
+    // An answer that names a request already ended without a result is nothing to price either.
+    fx.higgsfield.answer_next(
+        StatusCode::OK,
+        json!({"status": "failed", "request_id": JOB, "error": "Generation failed"}),
+    );
+    let ended = fx.submit().await;
+    assert_eq!(ended.stop_reason.as_deref(), Some("failed"));
+    assert!(!ended.job_pending);
+    assert!(no_update_within(&mut fx.updates, Duration::from_millis(300)).await);
+    assert!(fx.higgsfield.estimates().is_empty());
+    assert_eq!(
+        fx.higgsfield.calls().len(),
+        2,
+        "the blocked request reached nothing; the other two were submissions"
+    );
+
+    let (mut off, _store, _dir) = stored(unpriced()).await;
+    let submission = off.submit().await;
+    assert_eq!(submission.actual_cost_usd, None);
+    assert!(no_update_within(&mut off.updates, Duration::from_millis(300)).await);
+    assert!(off.higgsfield.estimates().is_empty());
+}
+
+/// An estimate that cannot be had leaves the request without a cost, as a model without a rate has none.
+/// The generation itself is not touched.
+#[tokio::test]
+async fn an_estimate_that_cannot_be_had_leaves_the_request_unpriced() {
+    for unusable in [
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"detail": "slow down"}),
+        ),
+        (StatusCode::OK, json!({"usd": "free"})),
+        (StatusCode::OK, json!({"usd": -1})),
+        (StatusCode::OK, json!({"price": "0.01"})),
+        (StatusCode::OK, json!(["0.01"])),
+    ] {
+        let (mut fx, store, _dir) = stored(Options::default()).await;
+        *fx.higgsfield.estimate.lock().unwrap() = Some(unusable.clone());
+        let submission = fx.submit().await;
+        assert!(
+            no_update_within(&mut fx.updates, Duration::from_millis(300)).await,
+            "{unusable:?}"
+        );
+        assert_eq!(fx.higgsfield.estimates().len(), 1, "asked once, not again");
+        let id = submission.id;
+        let stored = store
+            .reads
+            .run(move |c| gateway_core::store::read::get_request(c, id))
+            .await
+            .unwrap()
+            .unwrap()
+            .record;
+        assert_eq!(stored.actual_cost_usd, None, "{unusable:?}");
+        assert!(stored.job_pending);
+    }
+    // A number is taken as well as the reference's decimal string.
+    let (mut fx, _store, _dir) = stored(Options::default()).await;
+    *fx.higgsfield.estimate.lock().unwrap() = Some((StatusCode::OK, json!({"usd": 0.094})));
+    let _ = fx.submit().await;
+    let (row, _) = next_update(&mut fx.updates).await;
+    assert_eq!(row.actual_cost_usd, Some(0.094));
 }

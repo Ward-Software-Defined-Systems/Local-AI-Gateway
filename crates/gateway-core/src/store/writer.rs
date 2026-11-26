@@ -56,6 +56,13 @@ pub enum StoreCommand {
         update: Box<JobUpdate>,
         reply: oneshot::Sender<Result<Vec<RequestRecord>>>,
     },
+    /// Gives a request the cost that became known after it was written; the reply is the row as it now
+    /// reads, or nothing when the row has a cost already or is not there.
+    SetRequestCost {
+        id: Uuid,
+        usd: f64,
+        reply: oneshot::Sender<Result<Option<Box<RequestRecord>>>>,
+    },
     PersistAlert {
         alert: Alert,
         reply: oneshot::Sender<Result<i64>>,
@@ -151,6 +158,16 @@ impl StoreHandle {
             reply,
         })
         .await
+    }
+
+    /// Gives a request the cost that became known after it was written (a provider's estimate for it).
+    /// Only a request without a cost takes one, so a job that was not charged keeps its zero; and of
+    /// several rows that submitted the same job (a submission repeated under one idempotency key) only
+    /// the first to be priced carries the cost, the others take zero.
+    pub async fn set_request_cost(&self, id: Uuid, usd: f64) -> Result<Option<RequestRecord>> {
+        self.ask(|reply| StoreCommand::SetRequestCost { id, usd, reply })
+            .await
+            .map(|record| record.map(|boxed| *boxed))
     }
 
     pub async fn persist_alert(&self, alert: Alert) -> Result<i64> {
@@ -280,6 +297,15 @@ fn apply_command(tx: &Connection, cmd: StoreCommand, replies: &mut Vec<Reply>) {
             let result = in_savepoint(tx, |tx| rows::update_job(tx, &update));
             if let Err(err) = &result {
                 warn!(job = %update.job_id, error = %format!("{err:#}"), "failed to update a job's record");
+            }
+            replies.push(Box::new(move |commit| {
+                let _ = reply.send(after_commit(commit, result));
+            }));
+        }
+        StoreCommand::SetRequestCost { id, usd, reply } => {
+            let result = rows::set_request_cost(tx, id, usd).map(|record| record.map(Box::new));
+            if let Err(err) = &result {
+                warn!(request = %id, error = %format!("{err:#}"), "failed to set a request's cost");
             }
             replies.push(Box::new(move |commit| {
                 let _ = reply.send(after_commit(commit, result));

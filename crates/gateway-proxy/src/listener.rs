@@ -49,6 +49,8 @@ pub struct TargetFlags {
     pub rewrite_include_usage: bool,
     /// Higgsfield: move the job URLs its answers name to the address the client used.
     pub rewrite_job_urls: bool,
+    /// Higgsfield: ask its estimate endpoint what an accepted generation costs.
+    pub estimate_cost: bool,
 }
 
 /// One backend as a listener reaches it.
@@ -70,6 +72,7 @@ impl BackendUpstream {
                 record_passthrough: cfg.record_passthrough,
                 rewrite_include_usage: cfg.rewrite_include_usage,
                 rewrite_job_urls: cfg.rewrite_job_urls,
+                estimate_cost: cfg.estimate_cost,
             },
         }
     }

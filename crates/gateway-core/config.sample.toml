@@ -90,6 +90,12 @@ record_passthrough = true
 # (the official SDKs do) keeps asking the gateway and the result is recorded. It is the one change the
 # gateway makes to a response body. Turn it off behind a proxy that changes the scheme or the host.
 rewrite_job_urls = true
+# Higgsfield's answers carry no cost and it publishes no price list, but it will say what a request costs:
+# with this on, once a generation is accepted the gateway asks POST /estimate/<model> with the same body and
+# the client's own key, and records the answer as the request's cost (zero if the generation then fails, is
+# refused or is canceled, which Higgsfield does not charge). It is one request per generation that the
+# client did not make; the key is used for it and not kept. Off, Higgsfield's spend shows as unpriced.
+estimate_cost = true
 tls = "off"
 
 # One listener for every backend. The target is picked per request: an explicit prefix (/anthropic/...,

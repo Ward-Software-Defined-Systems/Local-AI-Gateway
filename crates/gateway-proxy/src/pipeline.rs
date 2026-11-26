@@ -137,6 +137,7 @@ impl RequestMeta {
                     record_passthrough: true,
                     rewrite_include_usage: false,
                     rewrite_job_urls: false,
+                    estimate_cost: false,
                 },
             ),
         };
@@ -771,11 +772,17 @@ async fn inference(st: ProxyState, mut meta: RequestMeta, req: Request) -> Respo
         return response;
     }
 
+    // Higgsfield has accepted a generation: what it costs is asked once the record is written. The
+    // probe is made here, where the client's own headers and the scanned body still are.
+    let cost_probe = (meta.api_format == ApiFormat::HiggsfieldGenerate)
+        .then(|| higgsfield::CostProbe::for_submission(&meta, &parts.headers, &body))
+        .flatten();
     let parser = parsers::select(meta.api_format, content_type.as_deref(), fields.streamed);
     let body = match parser {
         Some(parser) => {
             let capture_bodies = meta.flags.capture_bodies;
             let finisher = Finisher {
+                cost_probe,
                 st: st.clone(),
                 meta: meta.clone(),
                 status: status.as_u16(),
@@ -850,6 +857,8 @@ struct Finisher {
     capture: BodyCapture,
     timeline: Timeline,
     capture_bodies: bool,
+    /// The question to put to Higgsfield once this submission is recorded: what it costs.
+    cost_probe: Option<higgsfield::CostProbe>,
 }
 
 enum StreamEnd {
@@ -938,6 +947,7 @@ impl Finisher {
             capture,
             timeline,
             capture_bodies,
+            cost_probe,
         } = self;
         let ended = Instant::now();
         let wall = WallClock {
@@ -1104,7 +1114,16 @@ impl Finisher {
             job_pending: parsed.job_pending,
             ..base_record(&st, &meta, kind)
         };
+        // The price is asked only of a submission that named a job, and not of one that has already
+        // ended without a result; and only after the record is with the store, so the cost finds its row.
+        let priced = cost_probe.filter(|_| {
+            record.job_id.is_some() && higgsfield::is_priced(record.stop_reason.as_deref())
+        });
+        let id = record.id;
         complete(&st, record, bodies, findings).await;
+        if let Some(probe) = priced {
+            tokio::spawn(higgsfield::estimate(st, id, probe));
+        }
     }
 }
 

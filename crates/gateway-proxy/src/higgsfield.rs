@@ -18,10 +18,11 @@
 //! backend (`rewrite_job_urls`), and nothing else in an answer is touched.
 
 use std::pin::Pin;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{HeaderMap, HeaderValue, Method, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, header};
 use axum::response::Response;
 use bytes::{Bytes, BytesMut};
 use chrono::Utc;
@@ -31,6 +32,7 @@ use gateway_core::store::JobUpdate;
 use gateway_core::types::{Backend, Direction, FailureSource, Outcome, RequestKind};
 use serde_json::Value;
 use tracing::warn;
+use uuid::Uuid;
 
 use crate::error::ProxyError;
 use crate::http::{self, MAX_MODEL_NAME};
@@ -342,6 +344,131 @@ fn follow(st: &ProxyState, update: JobUpdate) {
             Err(err) => warn!(error = %format!("{err:#}"), "could not update a job's record"),
         }
     });
+}
+
+/// How long Higgsfield has to say what a request costs.
+const ESTIMATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What the gateway asks Higgsfield once it has accepted a generation: what that request costs. The
+/// API's answers carry no cost and it publishes no price list, but `POST /estimate/{endpoint id}` with a
+/// generation's parameters answers `{"usd": "0.094"}`, the amount for the account the credential belongs
+/// to.
+///
+/// This is the one request the gateway makes that no client made. It goes to the same upstream as the
+/// submission it prices, with the same body (which the DLP scan has passed) and the client's own
+/// credential, which is held for this call and dropped with it.
+pub struct CostProbe {
+    url: String,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+impl CostProbe {
+    /// The estimate call for the submission `meta` describes, when the backend's `estimate_cost` is on
+    /// and the request carries a credential to ask with.
+    pub fn for_submission(
+        meta: &RequestMeta,
+        request_headers: &HeaderMap,
+        body: &Bytes,
+    ) -> Option<CostProbe> {
+        if meta.backend != Backend::Higgsfield || !meta.flags.estimate_cost {
+            return None;
+        }
+        let endpoint = endpoint_id(&meta.forward_path)?;
+        let mut headers = HeaderMap::new();
+        for name in [
+            header::AUTHORIZATION,
+            HeaderName::from_static("hf-api-key"),
+            HeaderName::from_static("hf-secret"),
+        ] {
+            for value in request_headers.get_all(&name) {
+                let mut value = value.clone();
+                value.set_sensitive(true);
+                headers.append(name.clone(), value);
+            }
+        }
+        if headers.is_empty() {
+            return None;
+        }
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        Some(CostProbe {
+            url: format!("{}/estimate/{endpoint}", meta.upstream),
+            headers,
+            body: body.clone(),
+        })
+    }
+}
+
+/// Whether a submission whose answer said `status` is one to ask the price of: a request that has already
+/// ended without a result is not charged, so there is nothing to estimate.
+pub fn is_priced(status: Option<&str>) -> bool {
+    !matches!(status, Some("failed" | "nsfw" | "canceled"))
+}
+
+/// Asks Higgsfield what the request `id` costs and gives the row that cost. Run in a task of its own
+/// after the record has been handed to the store, so the client's answer never waits for it and the
+/// update finds its row. Without a store there is no row to price. A probe that fails leaves the request
+/// without a cost, as a model without a rate has none; nothing of the probe is logged but how it ended.
+pub async fn estimate(st: ProxyState, id: Uuid, probe: CostProbe) {
+    let Some(store) = st.ctx.store.clone() else {
+        return;
+    };
+    let answer = st
+        .ctx
+        .client_for(Backend::Higgsfield)
+        .post(&probe.url)
+        .headers(probe.headers)
+        .body(probe.body)
+        .timeout(ESTIMATE_TIMEOUT)
+        .send()
+        .await;
+    let usd = match answer {
+        Ok(answer) if answer.status().is_success() => match read_answer(answer).await {
+            Ok(whole) => estimate_usd(&whole),
+            Err(_) => None,
+        },
+        Ok(answer) => {
+            warn!(request = %id, status = answer.status().as_u16(), "Higgsfield gave no estimate; the request has no cost");
+            return;
+        }
+        Err(err) => {
+            warn!(request = %id, error = %err.without_url(), "the estimate call failed; the request has no cost");
+            return;
+        }
+    };
+    let Some(usd) = usd else {
+        warn!(request = %id, "Higgsfield's estimate could not be read; the request has no cost");
+        return;
+    };
+    match store.set_request_cost(id, usd).await {
+        Ok(Some(record)) => publish(
+            &st.ctx.events,
+            GatewayEvent::RequestUpdated {
+                record: Box::new(record),
+                change: RecordChange::Cost,
+            },
+        ),
+        // The row had a cost already: the job ended without being charged before the estimate came.
+        Ok(None) => {}
+        Err(err) => {
+            warn!(request = %id, error = %format!("{err:#}"), "could not record a request's cost")
+        }
+    }
+}
+
+/// The amount an estimate names: `{"usd": "0.094"}`, a decimal string in the reference's example, and a
+/// number is taken too. Anything that is not a plain non-negative amount is no estimate.
+fn estimate_usd(body: &[u8]) -> Option<f64> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let usd = match value.as_object()?.get("usd")? {
+        Value::String(text) => text.trim().parse::<f64>().ok()?,
+        Value::Number(number) => number.as_f64()?,
+        _ => return None,
+    };
+    (usd.is_finite() && (0.0..=1_000_000.0).contains(&usd)).then_some(usd)
 }
 
 /// Records the exchange as a passthrough row (metadata only), or just lets go of it when the backend's
@@ -678,6 +805,41 @@ mod tests {
             read(&long).error.unwrap().len(),
             rejection::ERROR_MESSAGE_MAX
         );
+    }
+
+    #[test]
+    fn an_estimate_is_a_plain_amount_in_dollars() {
+        assert_eq!(estimate_usd(br#"{"usd": "0.094"}"#), Some(0.094));
+        assert_eq!(estimate_usd(br#"{"usd":" 0.0032 "}"#), Some(0.0032));
+        assert_eq!(estimate_usd(br#"{"usd": 1.12}"#), Some(1.12));
+        assert_eq!(estimate_usd(br#"{"usd": 0}"#), Some(0.0));
+        for unusable in [
+            r#"{"usd": "free"}"#,
+            r#"{"usd": ""}"#,
+            r#"{"usd": "-0.01"}"#,
+            r#"{"usd": "NaN"}"#,
+            r#"{"usd": "inf"}"#,
+            r#"{"usd": 1e12}"#,
+            r#"{"usd": null}"#,
+            r#"{"usd": ["0.01"]}"#,
+            r#"{"price": "0.01"}"#,
+            r#"["0.01"]"#,
+            r#"{"detail":"Invalid credentials"}"#,
+            "0.01",
+            "",
+        ] {
+            assert_eq!(estimate_usd(unusable.as_bytes()), None, "{unusable}");
+        }
+    }
+
+    #[test]
+    fn a_request_that_ended_without_a_result_is_not_priced() {
+        for status in [None, Some("queued"), Some("in_progress"), Some("completed")] {
+            assert!(is_priced(status), "{status:?}");
+        }
+        for status in ["failed", "nsfw", "canceled"] {
+            assert!(!is_priced(Some(status)), "{status}");
+        }
     }
 
     const API: &str = "https://api.higgsfield.ai";

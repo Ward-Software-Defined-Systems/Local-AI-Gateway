@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use uuid::Uuid;
 
 use super::writer::JobUpdate;
@@ -339,6 +339,27 @@ pub fn update_job(conn: &Connection, update: &JobUpdate) -> Result<Vec<RequestRe
         }
     }
     Ok(changed)
+}
+
+/// Gives the request `id` a cost that became known after it was written, and returns the row when that
+/// changed it. A row that has a cost keeps it: a job that ended without being charged was set to zero, and
+/// an estimate arriving afterwards must not undo that. When another row of the same job is priced already
+/// (a submission repeated under one idempotency key names the same job twice, and is charged once), this
+/// one takes zero.
+pub fn set_request_cost(conn: &Connection, id: Uuid, usd: f64) -> Result<Option<RequestRecord>> {
+    conn.prepare_cached(&format!(
+        "UPDATE request_records AS r
+            SET actual_cost_usd = CASE WHEN EXISTS (
+                    SELECT 1 FROM request_records o
+                     WHERE o.backend = r.backend AND o.job_id = r.job_id
+                       AND o.id <> r.id AND o.actual_cost_usd IS NOT NULL)
+                THEN 0.0 ELSE ?2 END
+          WHERE r.id = ?1 AND r.actual_cost_usd IS NULL
+      RETURNING {RECORD_COLUMNS}"
+    ))?
+    .query_row(params![id.to_string(), usd], |row| map_record(row, true))
+    .optional()
+    .context("set request cost")
 }
 
 /// Keeps the hourly rollup for the record's bucket current.

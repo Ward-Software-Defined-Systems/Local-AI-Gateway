@@ -723,6 +723,158 @@ async fn retention_releases_a_job_that_was_never_seen_to_finish() {
     assert!(store.writer.update_job(late).await.unwrap().is_empty());
 }
 
+/// The cost the stored row `id` carries.
+async fn cost_of(store: &super::Store, id: Uuid) -> Option<f64> {
+    store
+        .reads
+        .run(move |c| read::get_request(c, id))
+        .await
+        .unwrap()
+        .unwrap()
+        .record
+        .actual_cost_usd
+}
+
+/// A provider's estimate arrives after the request was written, and in no fixed order with the job's
+/// end. Whichever comes first, a job that is charged ends with the estimate and one that is not ends
+/// with zero.
+#[tokio::test]
+async fn a_cost_learned_later_is_set_once_and_never_over_a_job_that_was_not_charged() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&temp_db_path(&dir)).await.unwrap();
+    let session = store.writer.start_session("t").await.unwrap();
+    let submit = |job: &str| higgsfield_submission(session, job, 5000);
+    let end = |job: &str, status: &str| {
+        let mut update = job_update(status, true);
+        update.job_id = job.to_string();
+        update
+    };
+    let persist = |rec: &RequestRecord| store.writer.persist_request(rec.clone(), vec![], vec![]);
+
+    // The estimate, then the job completes: charged.
+    let first = submit("estimate-then-completed");
+    persist(&first).await.unwrap();
+    let priced = store
+        .writer
+        .set_request_cost(first.id, 0.0125)
+        .await
+        .unwrap()
+        .expect("the row changed");
+    assert_eq!(priced.id, first.id);
+    assert_eq!(priced.actual_cost_usd, Some(0.0125));
+    assert!(priced.job_pending, "a cost says nothing of the job");
+    assert_eq!(priced.stop_reason.as_deref(), Some("queued"));
+    assert_eq!(
+        store.writer.set_request_cost(first.id, 9.0).await.unwrap(),
+        None,
+        "a request that has a cost keeps it"
+    );
+    store
+        .writer
+        .update_job(end("estimate-then-completed", "completed"))
+        .await
+        .unwrap();
+    assert_eq!(cost_of(&store, first.id).await, Some(0.0125));
+
+    // The job completes, then the estimate: charged all the same.
+    let late = submit("completed-then-estimate");
+    persist(&late).await.unwrap();
+    let ended = store
+        .writer
+        .update_job(end("completed-then-estimate", "completed"))
+        .await
+        .unwrap();
+    assert_eq!(ended[0].actual_cost_usd, None, "no estimate yet");
+    let priced = store
+        .writer
+        .set_request_cost(late.id, 0.05)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(priced.actual_cost_usd, Some(0.05));
+    assert!(!priced.job_pending);
+
+    // The estimate, then the job fails: nothing is charged.
+    let refunded = submit("estimate-then-failed");
+    persist(&refunded).await.unwrap();
+    store
+        .writer
+        .set_request_cost(refunded.id, 0.0125)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .writer
+        .update_job(end("estimate-then-failed", "failed"))
+        .await
+        .unwrap();
+    assert_eq!(cost_of(&store, refunded.id).await, Some(0.0));
+
+    // The job fails, then the estimate: the zero stands.
+    let failed_first = submit("failed-then-estimate");
+    persist(&failed_first).await.unwrap();
+    store
+        .writer
+        .update_job(end("failed-then-estimate", "nsfw"))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .writer
+            .set_request_cost(failed_first.id, 0.0125)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(cost_of(&store, failed_first.id).await, Some(0.0));
+
+    // A submission repeated under one idempotency key names the same job on two rows and is charged
+    // once: the second row to be priced takes zero.
+    let original = submit("submitted-twice");
+    let replay = submit("submitted-twice");
+    persist(&original).await.unwrap();
+    persist(&replay).await.unwrap();
+    store
+        .writer
+        .set_request_cost(original.id, 0.0125)
+        .await
+        .unwrap()
+        .unwrap();
+    let second = store
+        .writer
+        .set_request_cost(replay.id, 0.0125)
+        .await
+        .unwrap()
+        .expect("the replay is priced too, at nothing");
+    assert_eq!(second.actual_cost_usd, Some(0.0));
+    assert_eq!(cost_of(&store, original.id).await, Some(0.0125));
+
+    // A request this store does not have changes nothing.
+    assert_eq!(
+        store
+            .writer
+            .set_request_cost(Uuid::now_v7(), 1.0)
+            .await
+            .unwrap(),
+        None
+    );
+
+    let from = Utc::now() - Duration::hours(1);
+    let to = Utc::now() + Duration::hours(1);
+    let spend = store
+        .reads
+        .run(move |c| read::cloud_spend(c, from, to))
+        .await
+        .unwrap();
+    assert_eq!(spend.len(), 1);
+    assert_eq!((spend[0].requests, spend[0].unpriced), (6, 0));
+    assert!(
+        (spend[0].spend_usd - (0.0125 + 0.05 + 0.0125)).abs() < 1e-12,
+        "{}",
+        spend[0].spend_usd
+    );
+}
+
 fn finding(request_id: Uuid) -> Finding {
     Finding {
         request_id,

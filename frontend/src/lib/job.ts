@@ -23,3 +23,12 @@ export function jobFailed(r: RequestRecord): boolean {
 export function jobCanceled(r: RequestRecord): boolean {
   return isJobRow(r) && !r.job_pending && r.stop_reason === 'canceled'
 }
+
+/**
+ * Where a job's cost comes from. The provider's answers carry none: the figure is what its estimate
+ * endpoint said this request costs, and a job that failed, was refused or was canceled is not charged.
+ */
+export function jobCostNote(r: RequestRecord): string {
+  if (jobFailed(r) || jobCanceled(r)) return `(not charged: the job ended ${r.stop_reason})`
+  return r.job_pending ? "by the provider's estimate; zero if the job does not complete" : "by the provider's estimate for this request"
+}

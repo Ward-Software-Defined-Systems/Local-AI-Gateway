@@ -51,8 +51,9 @@ struct Options {
     capture_bodies: bool,
     record_passthrough: bool,
     rewrite_include_usage: bool,
-    /// Higgsfield's switch; no other backend reads it.
+    /// Higgsfield's two switches; no other backend reads them.
     rewrite_job_urls: bool,
+    estimate_cost: bool,
     store: Option<gateway_core::store::StoreHandle>,
     scanner: Option<Arc<dyn RequestScanner>>,
     session_id: i64,
@@ -67,6 +68,7 @@ impl Default for Options {
             record_passthrough: true,
             rewrite_include_usage: true,
             rewrite_job_urls: true,
+            estimate_cost: true,
             store: None,
             scanner: None,
             session_id: 7,
@@ -112,6 +114,7 @@ fn start_proxy(upstream: String, opts: Options) -> TestProxy {
                 record_passthrough: opts.record_passthrough,
                 rewrite_include_usage: opts.rewrite_include_usage,
                 rewrite_job_urls: opts.rewrite_job_urls,
+                estimate_cost: opts.estimate_cost,
             },
         }),
         tls: opts.tls.is_some(),
@@ -1354,6 +1357,7 @@ fn start_unified(
         record_passthrough: opts.record_passthrough,
         rewrite_include_usage: opts.rewrite_include_usage,
         rewrite_job_urls: opts.rewrite_job_urls,
+        estimate_cost: opts.estimate_cost,
     };
     let targets = targets
         .into_iter()
