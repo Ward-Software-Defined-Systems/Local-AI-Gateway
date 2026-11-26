@@ -533,8 +533,9 @@ pub async fn estimate(st: ProxyState, id: Uuid, probe: CostProbe) {
     .await;
 }
 
-/// The amount an estimate names: `{"usd": "0.094"}`, a decimal string in the reference's example, and a
-/// number is taken too. Anything that is not a plain non-negative amount is no estimate.
+/// The amount an estimate names. As captured it is `{"type": "estimate", "credits": "0.240", "usd": "0.015",
+/// "discount": null}`: dollars as a decimal string, beside the credits they are reckoned from. A number is
+/// taken too. Anything that is not a plain non-negative amount is no estimate.
 fn estimate_usd(body: &[u8]) -> Option<f64> {
     let value: Value = serde_json::from_slice(body).ok()?;
     let usd = match value.as_object()?.get("usd")? {
@@ -747,10 +748,10 @@ fn word(value: &str, max: usize) -> Option<String> {
 /// Whether an answer from `backend` to a request it accepted is given to the response scan. Higgsfield's
 /// are not. That scan is for what a model wrote, and nothing this API answers is that: a receipt, a
 /// status, a price, an upload slot. What its answers do carry is addresses in its storage, and a signed
-/// address names the key it was signed with. An upload slot's `upload_url` is a presigned URL (the
-/// reference shows an `x-amz-tagging` header to send with it), so its query holds the storage's access
-/// key id, and a session token when that key is a temporary one. To the scan those are a leaked AWS key,
-/// found again each time a client asks where to put a reference image.
+/// address names the key it was signed with. An upload slot's `upload_url` is an S3 presigned URL, and
+/// the one captured on 2026-11-26 was signed with a temporary key: its query holds that key's id and its
+/// session token. To the scan those are a leaked AWS key and a secret beside it, found again each time a
+/// client asks where to put a reference image.
 ///
 /// This is about the answers alone, and about those that are not refusals. Everything sent to the API is
 /// scanned as for any provider, and so is an error answer of its (`pipeline::scan_error_answer`): a
@@ -832,6 +833,129 @@ mod tests {
         end.await.unwrap();
         cost.await.unwrap();
         assert_eq!(*told.lock().unwrap(), ["the job's end", "the cost"]);
+    }
+
+    /// What Higgsfield answered on 2026-11-26, read by what reads it here. The completed status is not
+    /// among the captures: the address of its picture carries an identifier of the account, so its shape
+    /// is written out below with names of no one's.
+    #[test]
+    fn the_captured_answers_say_how_a_job_stands() {
+        macro_rules! captured {
+            ($name:literal) => {
+                &include_bytes!(concat!("../../../fixtures/higgsfield/", $name))[..]
+            };
+        }
+        let receipt = JobAnswer::read(captured!("submit-receipt.json")).unwrap();
+        assert_eq!(receipt.status.as_deref(), Some("queued"));
+        assert_eq!(
+            receipt.request_id.as_deref(),
+            Some("01a2192b-aade-787e-88bd-9e1898ac3bd7")
+        );
+        assert!(receipt.is_pending());
+
+        let running = JobAnswer::read(captured!("status-in-progress.json")).unwrap();
+        assert_eq!(running.status.as_deref(), Some("in_progress"));
+        assert_eq!(running.request_id, receipt.request_id);
+        assert!(running.is_pending());
+
+        let canceled = JobAnswer::read(captured!("status-canceled.json")).unwrap();
+        assert_eq!(canceled.status.as_deref(), Some("canceled"));
+        assert!(!canceled.is_pending());
+        assert_eq!(canceled.error, None);
+
+        let completed = JobAnswer::read(
+            br#"{"status":"completed","request_id":"01a2192b-aade-787e-88bd-9e1898ac3bd7","status_url":"https://api.higgsfield.ai/requests/01a2192b-aade-787e-88bd-9e1898ac3bd7/status","cancel_url":"https://api.higgsfield.ai/requests/01a2192b-aade-787e-88bd-9e1898ac3bd7/cancel","expires_at":"2026-12-03T18:44:02.680606+00:00","images":[{"url":"https://dexample.cloudfront.net/00000000-0000-4000-8000-000000000000/01a2192b-aade-787e-88bd-9e1898ac3bd7/11111111-1111-4111-8111-111111111111.png"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(completed.status.as_deref(), Some("completed"));
+        assert!(!completed.is_pending());
+
+        // A deleted request and a refused cancel are not states of a job.
+        let deleted = JobAnswer::read(captured!("delete.json")).unwrap();
+        assert_eq!(deleted.status.as_deref(), Some("deleted"));
+        assert!(
+            !is_terminal("deleted"),
+            "a status read still answers `completed` afterwards"
+        );
+        let refused = JobAnswer::read(captured!("cancel-400-in-progress.json")).unwrap();
+        assert_eq!(refused.status, None);
+        assert_eq!(refused.request_id, None);
+    }
+
+    /// The estimates as they came: an amount in dollars as a decimal string, beside the credits it is
+    /// reckoned from. It follows the batch size (four pictures of `soul/v2` are four times one's credits)
+    /// and, for `z-image/turbo`, not the resolution: `1k` and `2k` were the same answer.
+    #[test]
+    fn the_captured_estimates_give_their_dollars() {
+        for (estimate, usd) in [
+            (
+                &include_bytes!("../../../fixtures/higgsfield/estimate-z-image-turbo.json")[..],
+                0.015,
+            ),
+            (
+                &include_bytes!("../../../fixtures/higgsfield/estimate-soul-v2-batch-1.json")[..],
+                0.004,
+            ),
+            (
+                &include_bytes!("../../../fixtures/higgsfield/estimate-soul-v2-batch-4.json")[..],
+                0.013,
+            ),
+        ] {
+            assert_eq!(estimate_usd(estimate), Some(usd));
+        }
+        // A refusal of an estimate is no price.
+        assert_eq!(
+            estimate_usd(include_bytes!(
+                "../../../fixtures/higgsfield/400-not-one-of.json"
+            )),
+            None
+        );
+    }
+
+    /// The captured receipt with its two URLs moved: Higgsfield names them on the origin the gateway is
+    /// configured with, so they are found, and every other byte of the receipt is as it was sent.
+    #[test]
+    fn the_captured_receipts_urls_move_and_nothing_else_does() {
+        let receipt = std::str::from_utf8(include_bytes!(
+            "../../../fixtures/higgsfield/submit-receipt.json"
+        ))
+        .unwrap();
+        let moved = rewritten(receipt).expect("its URLs are on the API's origin");
+        let id = "01a2192b-aade-787e-88bd-9e1898ac3bd7";
+        assert_eq!(
+            moved,
+            format!(
+                r#"{{"status":"queued","request_id":"{id}","status_url":"{GATEWAY}/requests/{id}/status","cancel_url":"{GATEWAY}/requests/{id}/cancel","expires_after":604800}}"#
+            )
+        );
+        assert_eq!(
+            moved,
+            receipt.replace(
+                &format!("\"{API}/requests/"),
+                &format!("\"{GATEWAY}/requests/")
+            ),
+            "the two origins, and no other byte"
+        );
+        // A status carries the same two URLs, and they move the same way.
+        let running = std::str::from_utf8(include_bytes!(
+            "../../../fixtures/higgsfield/status-in-progress.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            rewritten(running).unwrap(),
+            running.replace(
+                &format!("\"{API}/requests/"),
+                &format!("\"{GATEWAY}/requests/")
+            )
+        );
+        // An answer without them is left alone.
+        for untouched in [
+            &include_bytes!("../../../fixtures/higgsfield/delete.json")[..],
+            &include_bytes!("../../../fixtures/higgsfield/estimate-z-image-turbo.json")[..],
+            &include_bytes!("../../../fixtures/higgsfield/401-invalid-credentials.json")[..],
+        ] {
+            assert_eq!(rewrite_job_urls(untouched, API, GATEWAY), None);
+        }
     }
 
     /// An answer is held and read whole only when it can be a receipt: JSON, and not compressed. Anything

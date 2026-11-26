@@ -1,7 +1,8 @@
 //! Higgsfield end to end, through the unified listener's `/higgsfield` prefix and through a listener of
-//! its own. The mock upstream speaks Higgsfield's API as its reference describes it
-//! (`https://docs.higgsfield.ai/docs/`, read 2026-11-26): a submission to a model's endpoint is answered at
-//! once with a request id and two URLs of the API's own origin, and the result is read from the status URL.
+//! its own. The mock upstream speaks Higgsfield's API as it answered on 2026-11-26 (`fixtures/higgsfield/`
+//! holds the bodies; its reference is `https://docs.higgsfield.ai/docs/`): a submission to a model's
+//! endpoint is answered at once with a request id and two URLs of the API's own origin, and the result is
+//! read from the status URL.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -108,31 +109,35 @@ impl Higgsfield {
                 let status = self.next_status();
                 answer(StatusCode::OK, status_body(&origin, id, status))
             }
-            ("GET", ["requests", _, "status"]) => answer(
-                StatusCode::NOT_FOUND,
-                json!({"detail": "Request not found"}),
-            ),
+            ("GET", ["requests", _, "status"]) => {
+                answer(StatusCode::NOT_FOUND, json!({"detail": "Not found"}))
+            }
             ("POST", ["requests", _, "cancel"]) if self.started.load(Ordering::SeqCst) => answer(
                 StatusCode::BAD_REQUEST,
-                json!({"detail": "The request has already started and can no longer be canceled"}),
+                json!({"detail": "Request is in progress"}),
             ),
             ("POST", ["requests", _, "cancel"]) => StatusCode::ACCEPTED.into_response(),
             ("POST", ["estimate", _, ..]) => match self.estimate.lock().unwrap().clone() {
                 Some((status, body)) => answer(status, body),
-                None => answer(StatusCode::OK, json!({"usd": "0.0125"})),
+                None => answer(
+                    StatusCode::OK,
+                    json!({"type": "estimate", "credits": "0.200", "usd": "0.0125", "discount": null}),
+                ),
             },
+            // The slot as it was captured, with made-up names: a public address on a CDN and a presigned
+            // one in storage, signed with a temporary key and its session token.
             ("POST", ["files", "generate-upload-url"]) => answer(
                 StatusCode::OK,
                 json!({
-                    "public_url": "https://cdn.example.com/input/reference.png",
-                    "upload_url": "https://storage.example.com/presigned-upload-url",
+                    "public_url": "https://cdn.example.com/account/reference.png",
+                    "upload_url": upload_url(),
                     "content_type": "image/png",
-                    "upload_headers": {"Content-Type": "image/png"},
+                    "upload_headers": {"Content-Type": "image/png", "x-amz-tagging": "retention=temporary"},
                 }),
             ),
             ("POST", [_, _, ..]) => match self.scripted.lock().unwrap().take() {
                 Some((status, body)) => answer(status, body),
-                None => answer(StatusCode::OK, status_body(&origin, JOB, "queued")),
+                None => answer(StatusCode::OK, receipt(&origin, JOB)),
             },
             _ => answer(StatusCode::NOT_FOUND, json!({"detail": "Not Found"})),
         }
@@ -173,6 +178,22 @@ impl Higgsfield {
     }
 }
 
+/// A presigned upload address of the shape Higgsfield hands out: the storage's own host, and a query that
+/// names the temporary key it was signed with and carries that key's session token. Put together here so
+/// that no line of this file holds something a secret scanner would take for a credential.
+fn upload_url() -> String {
+    format!(
+        "https://uploads-example.s3.amazonaws.com/account/reference.png?X-Amz-Algorithm=AWS4-HMAC-SHA256\
+         &X-Amz-Credential={}{}%2F20261126%2Feu-north-1%2Fs3%2Faws4_request&X-Amz-Date=20261126T184200Z\
+         &X-Amz-Expires=3600&X-Amz-SignedHeaders=content-type%3Bhost%3Bx-amz-tagging\
+         &X-Amz-Security-Token={}&X-Amz-Signature={}",
+        "ASIA",
+        "QWERTYUIOPASDFGH",
+        "made-up-session-token-".repeat(8),
+        "0f1e2d3c".repeat(8),
+    )
+}
+
 fn answer(status: StatusCode, body: Value) -> Response {
     (
         status,
@@ -199,6 +220,14 @@ fn status_body(origin: &str, id: &str, status: &str) -> Value {
         _ => {}
     }
     body
+}
+
+/// A submission's own answer: the request as it stands when it is accepted, and how long its data is kept
+/// once it has finished.
+fn receipt(origin: &str, id: &str) -> Value {
+    let mut receipt = status_body(origin, id, "queued");
+    receipt["expires_after"] = json!(604_800);
+    receipt
 }
 
 /// The unified listener over the mock and, beside it, a local server and OpenAI, so a request that should
@@ -558,10 +587,7 @@ async fn higgsfields_other_calls_are_scanned_and_refused_in_its_shape() {
         .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(
-        body["upload_url"],
-        "https://storage.example.com/presigned-upload-url"
-    );
+    assert_eq!(body["upload_url"], upload_url(), "as Higgsfield sent it");
     let record = next_record(&mut fx.proxy.events).await;
     assert_eq!(record.api_format, ApiFormat::CloudPassthrough);
     assert_eq!(record.model_requested, None);
@@ -737,7 +763,7 @@ async fn the_job_urls_come_back_under_the_address_the_client_used() {
     let here = format!("{}/higgsfield", fx.proxy.url);
     assert_eq!(
         text,
-        status_body(&here, JOB, "queued").to_string(),
+        receipt(&here, JOB).to_string(),
         "the two URLs moved, every other byte is Higgsfield's"
     );
     assert!(!text.contains(&fx.origin), "{text}");
@@ -823,7 +849,7 @@ async fn with_the_rewrite_off_the_answer_is_higgsfields_byte_for_byte() {
         .unwrap();
     assert_eq!(
         resp.text().await.unwrap(),
-        status_body(&fx.origin, JOB, "queued").to_string()
+        receipt(&fx.origin, JOB).to_string()
     );
     let record = next_record(&mut fx.proxy.events).await;
     assert_eq!(
@@ -1078,10 +1104,7 @@ async fn an_accepted_cancel_ends_the_job_and_a_refused_one_does_not() {
         .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(
-        body["detail"],
-        "The request has already started and can no longer be canceled"
-    );
+    assert_eq!(body["detail"], "Request is in progress");
     let refused = next_record(&mut fx.proxy.events).await;
     assert_eq!(
         refused.outcome,
@@ -1092,7 +1115,7 @@ async fn an_accepted_cancel_ends_the_job_and_a_refused_one_does_not() {
     );
     assert_eq!(
         refused.error_summary.as_deref(),
-        Some("The request has already started and can no longer be canceled")
+        Some("Request is in progress")
     );
     assert_eq!(refused.job_id.as_deref(), Some(JOB));
     assert!(no_update_within(&mut fx.updates, Duration::from_millis(200)).await);
@@ -1189,7 +1212,7 @@ async fn an_answer_that_says_nothing_of_the_job_changes_no_row() {
         .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["detail"], "Request not found");
+    assert_eq!(body["detail"], "Not found");
     let read = next_record(&mut fx.proxy.events).await;
     assert_eq!(
         read.outcome,
@@ -1198,7 +1221,7 @@ async fn an_answer_that_says_nothing_of_the_job_changes_no_row() {
             source: FailureSource::Upstream
         }
     );
-    assert_eq!(read.error_summary.as_deref(), Some("Request not found"));
+    assert_eq!(read.error_summary.as_deref(), Some("Not found"));
     assert_eq!(read.job_id.as_deref(), Some("another-request"));
 
     let resp = fx

@@ -147,12 +147,13 @@ the model from the path. Its other calls with a body (upload slots, estimates, t
 `Finisher::finish`). They are job metadata, never a model's output, and they carry storage addresses: an
 upload slot's `upload_url` is a presigned URL, whose query names the storage's access key id and, under a
 temporary key, a session token. The `aws-access-key-id` and `generic-secret-assignment` rules report those
-on every upload, which was seen on the debug binary with an S3-style URL from a stand-in (the reference
-shows the URL only as a placeholder, beside an `x-amz-tagging` upload header). A status read never went to
-the scan (`job_exchange` runs no parser), so the final answer that `update_job` stores is as it came too.
-Bodies bound for Higgsfield are scanned like any provider's, and so is a refusal from it: an error answer
-(any non-2xx, any backend) goes through the response scan before it is kept (`scan_error_answer`), because
-it can say back what it was sent, and a validation error of Higgsfield's carries the refused `input`.
+on every upload: the slot Higgsfield handed out on 2026-11-26 is an S3 presigned URL signed with a
+temporary key (`ASIA…`, with its `X-Amz-Security-Token`), the engine found both rules in it, and the same
+call through the gateway raised nothing. A status read never went to the scan (`job_exchange` runs no
+parser), so the final answer that `update_job` stores is as it came too. Bodies bound for Higgsfield are
+scanned like any provider's, and so is a refusal from it: an error answer (any non-2xx, any backend) goes
+through the response scan before it is kept (`scan_error_answer`), because it can say back what it was
+sent, and a validation error of Higgsfield's carries the refused `input`.
 
 **The receipt.** A submission is answered at once with `{"status": "queued", "request_id", "status_url",
 "cancel_url"}`. The parser keeps the status as the stop reason and the request id as the record's
@@ -409,13 +410,36 @@ is opaque, a `thought_summary` delta comes only when asked and from a model that
 Lite at `low` sent the signature alone), an image answer's `thought` step has no content and its image
 part is `data` plus `mime_type`, and a refusal is `{"error":{"message","code"}}` with a string code.
 
-There is no Higgsfield capture yet. Its shapes (the receipt, the status in each state, the three forms of
-`detail`, the estimate) are written into the tests from its reference, `https://docs.higgsfield.ai/docs/`
-as read on 2026-11-26, and the end-to-end tests run against a mock that speaks them
-(`gateway-proxy/src/tests/higgsfield.rs`). What the reference does not say, and a capture has to settle:
-whether the estimate follows `batch_size` and the resolution, how it is limited, what a status read of a
-deleted request answers, and what the presigned upload URL really looks like (Higgsfield's answers are
-left out of the response scan on the reading that it is an S3 URL).
+`fixtures/higgsfield/` holds Higgsfield's answers of 2026-11-26, taken straight from `api.higgsfield.ai`
+(a fixture is the provider's bytes, and the gateway would have moved two URLs): the receipt of a
+`z-image/turbo` submission and of a `soul/v2` one sent again under its `Idempotency-Key`, a status
+`in_progress` and one `canceled`, a cancel refused with 400, a deletion, three estimates, and the refusals
+(401, 404 for a model and for a request, 422 for a reused key, 500 for a body that is not JSON, and seven
+400s for a parameter). Two answers are not among them and are written out in the tests with names of no
+one's: a completed status and an upload slot. The address of a picture, and both addresses of a slot,
+carry an identifier of the account in their path, and the slot's is signed besides.
+
+What they settled. `status_url` and `cancel_url` are on `api.higgsfield.ai`, the configured upstream, in
+the receipt and in every status, so the rewrite finds them. A receipt carries `expires_after`, a finished
+status `expires_at`. A submission sent again under its key is answered `queued` with the first request's
+id although that request has completed, and is priced zero here; the key with another body is a 422. A
+cancel is 202 with no body while the request is queued, and 400 `Request is in progress` after. A deletion
+answers `{"request_id", "status": "deleted"}`, twice if asked twice; the status of a deleted request still
+reads `completed`, byte for byte as before, while its picture's address answers 403. The estimate is
+`{"type": "estimate", "credits", "usd", "discount"}`, the amounts decimal strings; it follows `batch_size`
+(four `soul/v2` pictures are four times one's credits) and the resolution where the model prices by it
+(`soul/v2` at `1080p` is dearer than at `720p`; `z-image/turbo` is the same at `1k` and `2k`).
+
+A parameter is not refused the way the reference has it. The answer is a 400 whose `detail` is one line in
+the `jsonschema` library's words, `resolution: '8k' is not one of ['1k', '2k']`: the field, the value as
+it was sent (whole: 300 characters came back), and what was wrong with it. That value is the client's
+text, so the summary keeps the field and the validator's words and drops it
+(`rejection::refusal_without_its_value`). FastAPI's list of items with an `input` was not among the
+answers, and is still read. Neither was every limit the reference states: a prompt longer than
+`z-image/turbo`'s 800 characters and a parameter no schema names were both accepted as generations.
+Through a gateway on the debug binary the same day, a `soul/v2` generation was followed from its receipt
+to `completed` in 34 seconds and priced by the estimate, its repeat took zero, and an upload slot raised
+no finding.
 
 ## Known gaps
 

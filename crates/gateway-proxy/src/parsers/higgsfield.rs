@@ -89,6 +89,38 @@ mod tests {
         }
     }
 
+    /// The receipts Higgsfield sent on 2026-11-26: for a submission, and for the same submission sent
+    /// again under its `Idempotency-Key` after the generation had completed. The second still says
+    /// `queued` and names the first request, as its reference warns.
+    #[test]
+    fn the_captured_receipts_name_their_job_and_say_it_is_queued() {
+        for (receipt, job) in [
+            (
+                &include_bytes!("../../../../fixtures/higgsfield/submit-receipt.json")[..],
+                "01a2192b-aade-787e-88bd-9e1898ac3bd7",
+            ),
+            (
+                &include_bytes!("../../../../fixtures/higgsfield/submit-replay-receipt.json")[..],
+                "01a2192e-35cc-75da-b5e4-b76569dd28e8",
+            ),
+        ] {
+            for chunk in [1, 64, 4096] {
+                let parsed = parse_all(Box::new(SubmitParser::new()), receipt, chunk).unwrap();
+                assert_eq!(parsed.stop_reason.as_deref(), Some("queued"));
+                assert_eq!(parsed.job_id.as_deref(), Some(job));
+                assert!(parsed.job_pending);
+                assert!(parsed.text.is_empty());
+                assert_eq!(parsed.prompt_tokens, None);
+            }
+        }
+        // A refusal is no receipt and names no job.
+        let refusal = &include_bytes!("../../../../fixtures/higgsfield/400-not-one-of.json")[..];
+        let parsed = parse_all(Box::new(SubmitParser::new()), refusal, 64).unwrap();
+        assert_eq!(parsed.job_id, None);
+        assert_eq!(parsed.stop_reason, None);
+        assert!(!parsed.job_pending);
+    }
+
     /// What the driver asks when the client has hung up: is there more of this answer worth reading? Of
     /// a receipt, all of it, until the object is whole.
     #[test]
