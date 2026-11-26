@@ -102,10 +102,12 @@ fn resolve_plain(table: &RoutingTable, local: &LocalModels, model: &str) -> Opti
             ollama_cloud,
         });
     }
+    // `higgsfield/x` is not a provider spelling: nothing is routed there by model.
     if let Ok(ModelRef {
         backend: Some(backend),
         model: rest,
     }) = ModelRef::parse(model)
+        && backend.takes_model_routes()
     {
         let ollama_cloud = backend == Backend::Ollama && is_ollama_cloud(local, &rest);
         return Some(ModelRoute {
@@ -142,7 +144,8 @@ fn resolve_plain(table: &RoutingTable, local: &LocalModels, model: &str) -> Opti
     None
 }
 
-/// `/anthropic/v1/messages` → `(Anthropic, "/v1/messages")`. Only the five backend ids are prefixes.
+/// `/anthropic/v1/messages` → `(Anthropic, "/v1/messages")`. Only the backend ids are prefixes, and only
+/// the first segment is read: `/higgsfield/openai/x` is Higgsfield's `/openai/x`.
 pub fn strip_provider_prefix(path: &str) -> Option<(Backend, String)> {
     let rest = path.strip_prefix('/')?;
     let (head, tail) = match rest.split_once('/') {
@@ -187,6 +190,11 @@ pub fn header_hint(headers: &HeaderMap) -> Option<Backend> {
 /// The header that binds a request to a cloud provider other than `backend`: a Gemini key going to
 /// Anthropic would be a leak, so the request is refused instead. Local targets accept every header, because
 /// Anthropic-format clients send `anthropic-version` to LM Studio and Ollama legitimately.
+///
+/// Higgsfield's credential is bound twice: by its legacy header pair, and by the `Key` scheme of its
+/// `Authorization` header, which no other provider uses. The second matters because its model ids begin
+/// with a vendor name: a client that forgot the `/higgsfield` prefix and asked for `/openai/<model>` would
+/// otherwise have its Higgsfield key carried to OpenAI.
 pub fn credential_conflict(headers: &HeaderMap, backend: Backend) -> Option<&'static str> {
     if backend.is_local() {
         return None;
@@ -196,11 +204,33 @@ pub fn credential_conflict(headers: &HeaderMap, backend: Backend) -> Option<&'st
         ("anthropic-version", Backend::Anthropic),
         ("openai-organization", Backend::OpenAi),
         ("openai-project", Backend::OpenAi),
+        ("hf-api-key", Backend::Higgsfield),
+        ("hf-secret", Backend::Higgsfield),
     ];
-    BOUND
+    if let Some((name, _)) = BOUND
         .iter()
         .find(|(name, owner)| *owner != backend && headers.contains_key(*name))
-        .map(|(name, _)| *name)
+    {
+        return Some(*name);
+    }
+    (backend != Backend::Higgsfield && has_key_scheme(headers))
+        .then_some("an Authorization of scheme Key")
+}
+
+/// `Authorization: Key <id>:<secret>`, the form Higgsfield's API takes its credential in.
+fn has_key_scheme(headers: &HeaderMap) -> bool {
+    headers
+        .get_all("authorization")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| {
+            value
+                .trim_start()
+                .split_once(char::is_whitespace)
+                .is_some_and(|(scheme, rest)| {
+                    scheme.eq_ignore_ascii_case("key") && !rest.trim().is_empty()
+                })
+        })
 }
 
 /// Whether `backend` serves `format`. The local servers answer for themselves (a path they lack is their
@@ -232,6 +262,8 @@ pub fn compatible(format: ApiFormat, backend: Backend) -> bool {
                 | Passthrough
                 | CloudPassthrough
         ),
+        // None of the language model formats: an OpenAI chat request under `/higgsfield/` is refused.
+        Backend::Higgsfield => matches!(format, Passthrough | CloudPassthrough),
     }
 }
 
@@ -431,6 +463,11 @@ mod tests {
         );
         assert_eq!(resolve_model(&table(), &local(), "llama-9"), None);
         assert_eq!(resolve_model(&table(), &local(), ""), None);
+        assert_eq!(
+            resolve_model(&table(), &local(), "higgsfield/z-image/turbo"),
+            None,
+            "nothing is routed to Higgsfield by model, a provider spelling included"
+        );
     }
 
     #[test]
@@ -450,6 +487,25 @@ mod tests {
         assert_eq!(strip_provider_prefix("/anthropicx/v1/messages"), None);
         assert_eq!(strip_provider_prefix("/v1/messages"), None);
         assert_eq!(strip_provider_prefix(""), None);
+        assert_eq!(
+            strip_provider_prefix("/higgsfield/xai/grok-imagine-image-2.0"),
+            Some((
+                Backend::Higgsfield,
+                "/xai/grok-imagine-image-2.0".to_string()
+            ))
+        );
+        assert_eq!(
+            strip_provider_prefix("/Higgsfield/openai/some-model"),
+            Some((Backend::Higgsfield, "/openai/some-model".to_string())),
+            "one prefix is stripped; the rest is Higgsfield's own path"
+        );
+        assert_eq!(
+            strip_provider_prefix("/higgsfield-ai/soul/v2/standard"),
+            None,
+            "a Higgsfield model id is not the prefix"
+        );
+        assert_eq!(path_family("/requests/abc/status"), None);
+        assert_eq!(path_family("/xai/grok-imagine-image-2.0"), None);
 
         assert_eq!(path_family("/api/v0/models"), Some(Backend::LmStudio));
         assert_eq!(path_family("/api/v0"), Some(Backend::LmStudio));
@@ -509,6 +565,70 @@ mod tests {
             h
         };
         assert_eq!(credential_conflict(&bearer_only, Backend::Gemini), None);
+        assert_eq!(credential_conflict(&bearer_only, Backend::Higgsfield), None);
+    }
+
+    /// Higgsfield's key is bound to Higgsfield whichever way it is sent, and names no backend by itself:
+    /// its model ids start with a vendor name, so `/openai/<model>` without the `/higgsfield` prefix would
+    /// otherwise deliver the key to OpenAI.
+    #[test]
+    fn a_higgsfield_credential_goes_to_higgsfield_only() {
+        let key = |value: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("authorization", value.parse().unwrap());
+            h
+        };
+        let modern = key("Key key-id:key-secret");
+        assert_eq!(credential_conflict(&modern, Backend::Higgsfield), None);
+        for other in [Backend::Anthropic, Backend::Gemini, Backend::OpenAi] {
+            assert_eq!(
+                credential_conflict(&modern, other),
+                Some("an Authorization of scheme Key"),
+                "{other}"
+            );
+        }
+        assert_eq!(
+            credential_conflict(&modern, Backend::Ollama),
+            None,
+            "local targets take anything"
+        );
+        assert_eq!(
+            header_hint(&modern),
+            None,
+            "the scheme routes nothing: Higgsfield is reached by its prefix or its own listener"
+        );
+        assert!(credential_conflict(&key("key  id:secret"), Backend::OpenAi).is_some());
+        for not_a_key in ["Key", "Key ", "Keyring abc", "Bearer Key abc", "Basic a2V5"] {
+            assert_eq!(
+                credential_conflict(&key(not_a_key), Backend::OpenAi),
+                None,
+                "{not_a_key:?}"
+            );
+        }
+
+        let mut legacy = HeaderMap::new();
+        legacy.insert("hf-api-key", "id".parse().unwrap());
+        legacy.insert("hf-secret", "secret".parse().unwrap());
+        assert_eq!(credential_conflict(&legacy, Backend::Higgsfield), None);
+        assert_eq!(
+            credential_conflict(&legacy, Backend::Anthropic),
+            Some("hf-api-key")
+        );
+        assert_eq!(header_hint(&legacy), None);
+        let mut secret_only = HeaderMap::new();
+        secret_only.insert("hf-secret", "secret".parse().unwrap());
+        assert_eq!(
+            credential_conflict(&secret_only, Backend::Gemini),
+            Some("hf-secret")
+        );
+
+        // And the other way: another provider's header on a request to Higgsfield.
+        let mut google = HeaderMap::new();
+        google.insert("x-goog-api-key", "g".parse().unwrap());
+        assert_eq!(
+            credential_conflict(&google, Backend::Higgsfield),
+            Some("x-goog-api-key")
+        );
     }
 
     #[test]

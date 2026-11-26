@@ -227,6 +227,8 @@ pub fn redact_headers(headers: &HeaderMap) -> Vec<(String, String)> {
                 "authorization"
                     | "x-api-key"
                     | "x-goog-api-key"
+                    | "hf-api-key"
+                    | "hf-secret"
                     | "cookie"
                     | "proxy-authorization"
                     | "set-cookie"
@@ -420,11 +422,18 @@ mod tests {
         headers.insert(header::AUTHORIZATION, "Bearer secret".parse().unwrap());
         headers.insert("x-api-key", "k".parse().unwrap());
         headers.insert("X-Goog-Api-Key", "g".parse().unwrap());
+        // Higgsfield's legacy pair; its current form is `Authorization: Key <id>:<secret>`.
+        headers.insert("Hf-Api-Key", "id".parse().unwrap());
+        headers.insert("hf-secret", "s".parse().unwrap());
+        headers.insert("idempotency-key", "one-per-call".parse().unwrap());
         headers.insert(header::USER_AGENT, "curl/8".parse().unwrap());
         let stored = redact_headers(&headers);
         assert!(stored.contains(&("authorization".to_string(), "[REDACTED]".to_string())));
         assert!(stored.contains(&("x-api-key".to_string(), "[REDACTED]".to_string())));
         assert!(stored.contains(&("x-goog-api-key".to_string(), "[REDACTED]".to_string())));
+        assert!(stored.contains(&("hf-api-key".to_string(), "[REDACTED]".to_string())));
+        assert!(stored.contains(&("hf-secret".to_string(), "[REDACTED]".to_string())));
+        assert!(stored.contains(&("idempotency-key".to_string(), "one-per-call".to_string())));
         assert!(stored.contains(&("user-agent".to_string(), "curl/8".to_string())));
     }
 

@@ -92,6 +92,8 @@ pub fn classify(backend: Backend, method: &Method, path: &str) -> ApiFormat {
             },
             // Anthropic and OpenAI serve only the `/v1` family above.
             Backend::Anthropic | Backend::OpenAi => ApiFormat::Passthrough,
+            // Higgsfield serves none of it; its own calls are scanned as cloud passthrough.
+            Backend::Higgsfield => ApiFormat::Passthrough,
         },
     }
 }

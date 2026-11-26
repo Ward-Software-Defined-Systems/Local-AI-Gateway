@@ -76,11 +76,22 @@ record_passthrough = true
 rewrite_include_usage = true
 tls = "off"
 
+# Higgsfield generates images and video. A request names its model in the path, not in a "model" field, so
+# nothing is routed to it by model: point a client's base URL at the /higgsfield prefix of the unified
+# listener (http://<host>:4000/higgsfield) or give it a listener here.
+[backends.higgsfield]
+enabled = true
+listen = []
+upstream = "https://api.higgsfield.ai"
+capture_bodies = true
+record_passthrough = true
+tls = "off"
+
 # One listener for every backend. The target is picked per request: an explicit prefix (/anthropic/...,
-# /openai/..., /gemini/..., /lmstudio/..., /ollama/...) or a provider-specific path (/api/v0/*, /api/*,
-# /v1beta/*) first; then the model (an alias, the live LM Studio and Ollama model lists, a "provider/model"
-# spelling, the routes below, then claude-* / gemini-* / gpt-*); then a provider header; then
-# default_backend. The addresses and tls need a restart; everything else reloads live.
+# /openai/..., /gemini/..., /higgsfield/..., /lmstudio/..., /ollama/...) or a provider-specific path
+# (/api/v0/*, /api/*, /v1beta/*) first; then the model (an alias, the live LM Studio and Ollama model lists,
+# a "provider/model" spelling, the routes below, then claude-* / gemini-* / gpt-*); then a provider header;
+# then default_backend. The addresses and tls need a restart; everything else reloads live.
 [unified]
 enabled = true
 listen = ["127.0.0.1:4000"]
@@ -128,8 +139,8 @@ known_secrets_file = "known-secrets.toml"
 max_scan_bytes = 8388608
 
 [dlp.cloud]
-# Requests routed to Ollama ":cloud" models or to Anthropic, Gemini and OpenAI leave the machine, so
-# secrets in them are blocked by default.
+# Requests routed to Ollama ":cloud" models or to Anthropic, Gemini, OpenAI and Higgsfield leave the
+# machine, so secrets in them are blocked by default.
 request_action = "block"
 pii_action = "alert"
 

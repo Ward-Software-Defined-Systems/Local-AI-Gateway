@@ -89,7 +89,7 @@ pub async fn run(
             Backend::Ollama => {
                 crate::ollama::snapshot(&client, &cfg.upstream, previous_models, Utc::now()).await
             }
-            Backend::Anthropic | Backend::Gemini | Backend::OpenAi => break,
+            Backend::Anthropic | Backend::Gemini | Backend::OpenAi | Backend::Higgsfield => break,
         };
 
         let changed = previous.as_ref().is_none_or(|p| {

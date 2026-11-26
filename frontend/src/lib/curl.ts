@@ -1,5 +1,8 @@
 import type { RequestRecord } from '../api/types'
 
+/** Header values the gateway stores redacted (`http::redact_headers`), besides `authorization`. */
+const REDACTED_HEADERS = ['x-api-key', 'x-goog-api-key', 'hf-api-key', 'hf-secret', 'cookie']
+
 /** A `curl` command that replays the request against the listener it came through, credentials redacted. */
 export function copyAsCurl(record: RequestRecord, body: string | null): string {
   const [host, port] = record.listener.split(':')
@@ -8,7 +11,9 @@ export function copyAsCurl(record: RequestRecord, body: string | null): string {
   const parts = ['curl', '-sN', record.method !== 'GET' ? `-X ${record.method}` : '', shellQuote(url)].filter(Boolean)
   for (const [name, value] of record.request_headers) {
     if (['host', 'content-length', 'connection', 'accept-encoding', 'x-request-id'].includes(name)) continue
-    const shown = name === 'authorization' ? 'Bearer <REDACTED>' : name === 'x-api-key' || name === 'x-goog-api-key' || name === 'cookie' ? '<REDACTED>' : value
+    // Higgsfield's credential is `Authorization: Key <id>:<secret>`, or the legacy `hf-api-key` / `hf-secret` pair.
+    const authorization = record.backend === 'higgsfield' ? 'Key <REDACTED>' : 'Bearer <REDACTED>'
+    const shown = name === 'authorization' ? authorization : REDACTED_HEADERS.includes(name) ? '<REDACTED>' : value
     parts.push('-H', shellQuote(`${name}: ${shown}`))
   }
   if (body !== null && body !== '' && record.method !== 'GET') {

@@ -14,8 +14,10 @@ use crate::types::Backend;
 pub const MAX_MODEL_REF_LEN: usize = 256;
 
 /// A model as a client or the configuration spells it. `anthropic/claude-sonnet-5-5` names the provider;
-/// `gemma4:12b-mlx` leaves it to the resolver. Only the five backend ids count as a provider prefix, so LM
-/// Studio's `publisher/model` ids such as `qwen/qwen3.6-27b` are plain model names.
+/// `gemma4:12b-mlx` leaves it to the resolver. Only the backend ids count as a provider prefix, so LM
+/// Studio's `publisher/model` ids such as `qwen/qwen3.6-27b` are plain model names. A reference that names
+/// a backend nothing is routed to by model (`Backend::takes_model_routes`) still parses; validation
+/// refuses it in an alias and the resolver reads it as a plain name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelRef {
     pub backend: Option<Backend>,

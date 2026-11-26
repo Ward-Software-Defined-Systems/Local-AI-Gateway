@@ -323,6 +323,15 @@ pub fn print(checks: &[Check]) -> bool {
 mod tests {
     use super::*;
 
+    /// Points every backend's upstream at a port nothing listens on. `run_checks` probes each enabled
+    /// upstream, the cloud providers' included, so without this a test would reach their real hosts; the
+    /// probes must not hang, and nothing may leave the machine. Every backend, so a new one is covered.
+    fn offline(config: &mut Config) {
+        for backend in gateway_core::types::Backend::ALL {
+            config.backends.get_mut(backend).upstream = "http://127.0.0.1:9".into();
+        }
+    }
+
     #[test]
     fn a_default_config_in_a_temp_dir_has_no_failures() {
         let dir = tempfile::tempdir().unwrap();
@@ -331,12 +340,7 @@ mod tests {
             config_dir: dir.path().to_path_buf(),
         };
         let mut config = Config::default();
-        // Nothing listens on these during tests; the probes must not hang, and nothing may leave the machine.
-        config.backends.lmstudio.upstream = "http://127.0.0.1:9".into();
-        config.backends.ollama.upstream = "http://127.0.0.1:9".into();
-        config.backends.anthropic.upstream = "http://127.0.0.1:9".into();
-        config.backends.gemini.upstream = "http://127.0.0.1:9".into();
-        config.backends.openai.upstream = "http://127.0.0.1:9".into();
+        offline(&mut config);
         let checks = run_checks(&config, &dir.path().join("config.toml"), &paths, dir.path());
         assert!(
             checks.iter().all(|c| c.level != Level::Fail),
@@ -368,6 +372,7 @@ mod tests {
         }
         let mut config =
             Config::parse("[[dlp.custom_rules]]\nid = \"bad\"\nregex = \"(\"\n").unwrap();
+        offline(&mut config);
         config.backends.lmstudio.enabled = false;
         config.backends.ollama.enabled = false;
         let checks = run_checks(&config, &dir.path().join("config.toml"), &paths, dir.path());

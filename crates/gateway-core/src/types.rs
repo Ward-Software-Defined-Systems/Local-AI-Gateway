@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// The servers the gateway fronts: the two local inference servers, which are polled and get their own
-/// listeners, and the three cloud providers the unified listener can route to. Every request to a cloud
-/// provider leaves the machine.
+/// listeners, and the four cloud providers the unified listener can route to. Every request to a cloud
+/// provider leaves the machine. Higgsfield is the one that is not a language model API: its requests name
+/// the model in the path and are answered later, on a status call (`gateway-proxy/src/higgsfield.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Backend {
     #[serde(rename = "lmstudio")]
@@ -24,21 +25,28 @@ pub enum Backend {
     Gemini,
     #[serde(rename = "openai")]
     OpenAi,
+    #[serde(rename = "higgsfield")]
+    Higgsfield,
 }
 
 impl Backend {
-    pub const ALL: [Backend; 5] = [
+    pub const ALL: [Backend; 6] = [
         Backend::LmStudio,
         Backend::Ollama,
         Backend::Anthropic,
         Backend::Gemini,
         Backend::OpenAi,
+        Backend::Higgsfield,
     ];
     /// The local inference servers.
     pub const LOCAL: [Backend; 2] = [Backend::LmStudio, Backend::Ollama];
     /// The hosted APIs; a request to one of these is cloud egress.
-    pub const CLOUD_PROVIDERS: [Backend; 3] =
-        [Backend::Anthropic, Backend::Gemini, Backend::OpenAi];
+    pub const CLOUD_PROVIDERS: [Backend; 4] = [
+        Backend::Anthropic,
+        Backend::Gemini,
+        Backend::OpenAi,
+        Backend::Higgsfield,
+    ];
 
     /// The stable identifier used in config keys, URLs and the database.
     pub fn as_str(self) -> &'static str {
@@ -48,6 +56,7 @@ impl Backend {
             Backend::Anthropic => "anthropic",
             Backend::Gemini => "gemini",
             Backend::OpenAi => "openai",
+            Backend::Higgsfield => "higgsfield",
         }
     }
 
@@ -59,6 +68,7 @@ impl Backend {
             Backend::Anthropic => "Anthropic",
             Backend::Gemini => "Gemini",
             Backend::OpenAi => "OpenAI",
+            Backend::Higgsfield => "Higgsfield",
         }
     }
 
@@ -71,6 +81,13 @@ impl Backend {
     pub fn is_cloud_provider(self) -> bool {
         !self.is_local()
     }
+
+    /// Whether a request can be sent here because of the model it names: an alias, a `provider/model`
+    /// spelling, a configured route or the default backend. Higgsfield's requests name the model in the
+    /// path and carry no `model`, so it is reached by its `/higgsfield` prefix or its own listener only.
+    pub fn takes_model_routes(self) -> bool {
+        !matches!(self, Backend::Higgsfield)
+    }
 }
 
 impl fmt::Display for Backend {
@@ -80,7 +97,9 @@ impl fmt::Display for Backend {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("unknown backend `{0}` (expected one of lmstudio, ollama, anthropic, gemini, openai)")]
+#[error(
+    "unknown backend `{0}` (expected one of lmstudio, ollama, anthropic, gemini, openai, higgsfield)"
+)]
 pub struct UnknownBackend(pub String);
 
 impl FromStr for Backend {
@@ -93,6 +112,7 @@ impl FromStr for Backend {
             "anthropic" => Ok(Backend::Anthropic),
             "gemini" => Ok(Backend::Gemini),
             "openai" => Ok(Backend::OpenAi),
+            "higgsfield" => Ok(Backend::Higgsfield),
             other => Err(UnknownBackend(other.to_string())),
         }
     }
@@ -213,6 +233,7 @@ mod tests {
         assert_eq!("anthropic".parse::<Backend>(), Ok(Backend::Anthropic));
         assert_eq!("Gemini".parse::<Backend>(), Ok(Backend::Gemini));
         assert_eq!("openai".parse::<Backend>(), Ok(Backend::OpenAi));
+        assert_eq!("Higgsfield".parse::<Backend>(), Ok(Backend::Higgsfield));
         assert_eq!(
             "vllm".parse::<Backend>(),
             Err(UnknownBackend("vllm".into()))
@@ -231,6 +252,7 @@ mod tests {
         assert!(BackendGroup::Local.contains(Backend::Ollama));
         assert!(!BackendGroup::Local.contains(Backend::Gemini));
         assert!(BackendGroup::Cloud.contains(Backend::Gemini));
+        assert!(BackendGroup::Cloud.contains(Backend::Higgsfield));
         assert_eq!(
             serde_json::from_str::<BackendGroup>("\"cloud\"").unwrap(),
             BackendGroup::Cloud

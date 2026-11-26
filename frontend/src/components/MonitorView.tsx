@@ -28,7 +28,7 @@ function useMinuteTick(): number {
 }
 
 /** One fixed colour per provider, so a provider keeps its colour whatever else is on the chart. */
-const PROVIDER_COLOURS: Record<string, string> = { anthropic: SERIES[0], gemini: SERIES[1], openai: SERIES[2] }
+const PROVIDER_COLOURS: Record<string, string> = { anthropic: SERIES[0], gemini: SERIES[1], openai: SERIES[2], higgsfield: SERIES[3] }
 
 /** The Overview (no scope), the per-backend tabs and the Cloud tab share this composition. */
 export default function MonitorView({ scope }: { scope?: Scope }) {

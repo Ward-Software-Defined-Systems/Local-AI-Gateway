@@ -101,7 +101,7 @@ pub struct TlsConfig {
 // backends
 // ---------------------------------------------------------------------------------------------------------
 
-/// One table per backend: the two local servers and the three cloud providers. The cloud providers are
+/// One table per backend: the two local servers and the four cloud providers. The cloud providers are
 /// enabled by default with no listener of their own, so they are reachable through the unified listener
 /// and nothing else until an operator gives them a port.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -111,6 +111,7 @@ pub struct BackendsConfig {
     pub anthropic: BackendConfig,
     pub gemini: BackendConfig,
     pub openai: BackendConfig,
+    pub higgsfield: BackendConfig,
 }
 
 impl Default for BackendsConfig {
@@ -121,6 +122,7 @@ impl Default for BackendsConfig {
             anthropic: BackendConfig::defaults_for(Backend::Anthropic),
             gemini: BackendConfig::defaults_for(Backend::Gemini),
             openai: BackendConfig::defaults_for(Backend::OpenAi),
+            higgsfield: BackendConfig::defaults_for(Backend::Higgsfield),
         }
     }
 }
@@ -133,6 +135,18 @@ impl BackendsConfig {
             Backend::Anthropic => &self.anthropic,
             Backend::Gemini => &self.gemini,
             Backend::OpenAi => &self.openai,
+            Backend::Higgsfield => &self.higgsfield,
+        }
+    }
+
+    pub fn get_mut(&mut self, backend: Backend) -> &mut BackendConfig {
+        match backend {
+            Backend::LmStudio => &mut self.lmstudio,
+            Backend::Ollama => &mut self.ollama,
+            Backend::Anthropic => &mut self.anthropic,
+            Backend::Gemini => &mut self.gemini,
+            Backend::OpenAi => &mut self.openai,
+            Backend::Higgsfield => &mut self.higgsfield,
         }
     }
 
@@ -154,6 +168,7 @@ struct BackendsPatch {
     anthropic: BackendPatch,
     gemini: BackendPatch,
     openai: BackendPatch,
+    higgsfield: BackendPatch,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -180,6 +195,7 @@ impl<'de> Deserialize<'de> for BackendsConfig {
             anthropic: BackendConfig::defaults_for(Backend::Anthropic).apply(patch.anthropic),
             gemini: BackendConfig::defaults_for(Backend::Gemini).apply(patch.gemini),
             openai: BackendConfig::defaults_for(Backend::OpenAi).apply(patch.openai),
+            higgsfield: BackendConfig::defaults_for(Backend::Higgsfield).apply(patch.higgsfield),
         })
     }
 }
@@ -223,6 +239,8 @@ impl BackendConfig {
                 true,
             ),
             Backend::OpenAi => (Vec::new(), "https://api.openai.com".to_string(), true),
+            // Higgsfield serves no OpenAI format, so there is no usage frame to ask for.
+            Backend::Higgsfield => (Vec::new(), "https://api.higgsfield.ai".to_string(), false),
         };
         Self {
             enabled: true,
@@ -756,6 +774,13 @@ impl Config {
                     unified.default_backend.as_str()
                 )));
             }
+            if !unified.default_backend.takes_model_routes() {
+                issues.push(Issue::error(format!(
+                    "unified.default_backend = {:?}: {}",
+                    unified.default_backend.as_str(),
+                    no_model_routes(unified.default_backend)
+                )));
+            }
         }
         let mut alias_names: Vec<String> = Vec::new();
         for (name, target) in &unified.aliases {
@@ -791,6 +816,14 @@ impl Config {
                             "{alias_key} points at {backend}, which is disabled"
                         )));
                     }
+                    if let Some(backend) = target.backend
+                        && !backend.takes_model_routes()
+                    {
+                        issues.push(Issue::error(format!(
+                            "{alias_key} points at {backend}: {}",
+                            no_model_routes(backend)
+                        )));
+                    }
                     if unified
                         .aliases
                         .keys()
@@ -816,6 +849,13 @@ impl Config {
                 issues.push(Issue::error(format!(
                     "unified.routes[{i}] names {}, which is disabled",
                     route.backend
+                )));
+            }
+            if !route.backend.takes_model_routes() {
+                issues.push(Issue::error(format!(
+                    "unified.routes[{i}] names {}: {}",
+                    route.backend,
+                    no_model_routes(route.backend)
                 )));
             }
             if prefixes.contains(&prefix) {
@@ -1005,6 +1045,14 @@ fn backend_ids() -> String {
         .join(", ")
 }
 
+/// Why a backend that `Backend::takes_model_routes` excludes cannot be a default, a route or an alias
+/// target, and how it is reached instead.
+fn no_model_routes(backend: Backend) -> String {
+    format!(
+        "its requests name the model in the path, not in a `model` field, so nothing can be routed to it by model; reach it at /{backend}/... on the unified listener or give it a listener of its own"
+    )
+}
+
 fn is_plain_http(upstream: &str) -> bool {
     upstream.trim().to_ascii_lowercase().starts_with("http://")
 }
@@ -1154,11 +1202,17 @@ mod tests {
             );
         }
         for backend in Backend::CLOUD_PROVIDERS {
-            assert!(
+            // Higgsfield serves no OpenAI format, so it has no usage frame to ask for.
+            assert_eq!(
                 cfg.backends.get(backend).rewrite_include_usage,
+                backend != Backend::Higgsfield,
                 "{backend}: usage comes only with stream_options"
             );
         }
+        assert_eq!(
+            cfg.backends.higgsfield.upstream,
+            "https://api.higgsfield.ai"
+        );
         let cfg =
             Config::parse("[backends.gemini]\nupstream = \"http://gemini.example.net\"\n").unwrap();
         let errs = errors(&cfg);
@@ -1274,6 +1328,52 @@ mod tests {
         let cfg = Config::parse("[unified.aliases]\nfast = \"ollama/gemma4:12b-mlx\"\n[[unified.routes]]\nmodel_prefix = \"mistral-\"\nbackend = \"ollama\"\n").unwrap();
         assert!(errors(&cfg).is_empty(), "{:?}", errors(&cfg));
         assert_eq!(cfg.unified.routes[0].backend, Backend::Ollama);
+    }
+
+    /// Higgsfield's requests carry no `model`, so nothing in the model-based routing may name it: a
+    /// request sent there by a default, a route or an alias would not be one of its own.
+    #[test]
+    fn nothing_routes_to_higgsfield_by_model() {
+        assert!(!Backend::Higgsfield.takes_model_routes());
+        for backend in Backend::ALL {
+            assert_eq!(
+                backend.takes_model_routes(),
+                backend != Backend::Higgsfield,
+                "{backend}"
+            );
+        }
+        let cfg = Config::parse(
+            "[unified]\ndefault_backend = \"higgsfield\"\n[unified.aliases]\npicture = \"higgsfield/z-image/turbo\"\n[[unified.routes]]\nmodel_prefix = \"z-image\"\nbackend = \"higgsfield\"\n",
+        )
+        .unwrap();
+        let errs = errors(&cfg);
+        let has = |needle: &str| errs.iter().any(|e| e.contains(needle));
+        assert!(
+            has(
+                "unified.default_backend = \"higgsfield\": its requests name the model in the path"
+            ),
+            "{errs:?}"
+        );
+        assert!(
+            has(
+                "unified.aliases.picture points at higgsfield: its requests name the model in the path"
+            ),
+            "{errs:?}"
+        );
+        assert!(
+            has("unified.routes[0] names higgsfield: its requests name the model in the path"),
+            "{errs:?}"
+        );
+        assert!(has("reach it at /higgsfield/..."), "{errs:?}");
+        assert_eq!(errs.len(), 3, "{errs:?}");
+        let cfg = Config::parse("[unified.aliases]\nhiggsfield = \"gpt-5\"\n").unwrap();
+        assert!(
+            errors(&cfg)
+                .iter()
+                .any(|e| e.contains("an alias may not be named after a backend")),
+            "{:?}",
+            errors(&cfg)
+        );
     }
 
     #[test]

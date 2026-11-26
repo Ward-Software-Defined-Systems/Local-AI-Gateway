@@ -1,4 +1,5 @@
-//! Reverse proxy in front of LM Studio and Ollama, and the gateway to Anthropic, Gemini and OpenAI.
+//! Reverse proxy in front of LM Studio and Ollama, and the gateway to Anthropic, Gemini, OpenAI and
+//! Higgsfield.
 //!
 //! A fixed listener forwards every request to one backend; the unified listener picks the backend per
 //! request (`route`). Inference requests are buffered (capped), scanned, optionally rewritten

@@ -451,7 +451,8 @@ mod tests {
                 Backend::LmStudio,
                 Backend::Ollama,
                 Backend::Anthropic,
-                Backend::Gemini
+                Backend::Gemini,
+                Backend::Higgsfield
             ]
         );
         assert_eq!(
@@ -467,7 +468,7 @@ mod tests {
         assert_eq!(listeners[1].listen.port(), 4001);
         assert_eq!(
             listeners[1].summary(),
-            "unified → lmstudio, ollama, anthropic, gemini"
+            "unified → lmstudio, ollama, anthropic, gemini, higgsfield"
         );
         let config = gateway_core::config::Config::parse("[unified]\nenabled = false\n").unwrap();
         assert!(ListenerConfig::unified(&config.unified, &config.backends).is_empty());

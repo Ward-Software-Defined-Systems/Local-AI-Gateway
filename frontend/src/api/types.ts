@@ -1,6 +1,6 @@
 // Mirrors of the Rust serde shapes in gateway-core and the dashboard API. Kept in step by hand.
 
-export type Backend = 'lmstudio' | 'ollama' | 'anthropic' | 'gemini' | 'openai'
+export type Backend = 'lmstudio' | 'ollama' | 'anthropic' | 'gemini' | 'openai' | 'higgsfield'
 /** The two families of backends, as the metrics and request APIs scope them. */
 export type BackendGroup = 'local' | 'cloud'
 export type Platform = 'macos' | 'linux' | 'other'
@@ -357,11 +357,12 @@ export const BACKEND_NAMES: Record<Backend, string> = {
   anthropic: 'Anthropic',
   gemini: 'Gemini',
   openai: 'OpenAI',
+  higgsfield: 'Higgsfield',
 }
 /** The servers on this machine: polled, with their own listeners and process stats. */
 export const LOCAL_BACKENDS: Backend[] = ['lmstudio', 'ollama']
 /** The hosted APIs: every request to one leaves the machine. */
-export const CLOUD_BACKENDS: Backend[] = ['anthropic', 'gemini', 'openai']
+export const CLOUD_BACKENDS: Backend[] = ['anthropic', 'gemini', 'openai', 'higgsfield']
 
 export type FindingCategory = 'secret' | 'pii' | 'known_secret' | 'custom'
 export type DlpAction = 'record' | 'alert' | 'block'
