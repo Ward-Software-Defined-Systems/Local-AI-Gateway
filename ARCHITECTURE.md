@@ -69,6 +69,15 @@ A listener has a mode. `Fixed` sends everything to one backend, as the per-backe
 `Unified` (`[unified]`, port 4000 by default) holds every enabled backend as a target and chooses per
 request. The choice is made as early as the request allows:
 
+0. The path is read in the form it will be sent in (`http::sent_path`). The upstream URL is parsed by the
+   HTTP client, and a URL parser resolves dot segments (`..`, `%2e%2e`), reads a backslash as a slash and
+   escapes what a path may not hold, so `/v1/x/../chat/completions` reaches a backend as
+   `/v1/chat/completions`. The same parser is run on the incoming path first, and everything below (the
+   prefix, the format, whether the body is scanned, the recorded path) works on its result. Read as
+   written, such a path was an unknown one that went past the scan on a local listener, and
+   `/%2e%2e/z-image/turbo` was a Higgsfield endpoint whose estimate URL resolved to the model's own
+   endpoint and submitted the generation twice.
+
 1. From the path alone (`RequestMeta::new`): an explicit prefix (`/anthropic/v1/messages` → Anthropic,
    stripped before forwarding) or a provider-specific family (`/api/v0/*` → LM Studio, other `/api/*` →
    Ollama, `/v1beta/*` and `/v1/models/{model}:{method}` → Gemini). Anything else is provisionally the
@@ -174,12 +183,14 @@ is what the client received.
 
 **Cost.** `inference` builds a `CostProbe` for an accepted submission (`estimate_cost`): `POST
 {upstream}/estimate/{endpoint id}` with the submission's body and the client's credential headers, and
-nothing else of the request. `Finisher::finish` spawns it after the record is with the store, and only
-when the answer named a job that has not already ended without a result. Its `{"usd"}` reaches the row
-through `set_request_cost` and the dashboard as `request_updated`. The estimate and the job's end arrive
-in no fixed order, and the two store commands commute: a cost is set only on a row that has none, a job
-that is not charged is set to zero, and of several rows naming the same job (a submission repeated under
-one `Idempotency-Key`) the second to be priced takes zero.
+nothing else of the request. The address is checked as the HTTP client will read it (`estimate_url`): the
+same body at the model's own endpoint is a generation, so an estimate is asked at the estimate's path or
+not at all, and an endpoint id holds no dot segment to begin with. `Finisher::finish` spawns it after the
+record is with the store, and only when the answer named a job that has not already ended without a
+result. Its `{"usd"}` reaches the row through `set_request_cost` and the dashboard as `request_updated`.
+The estimate and the job's end arrive in no fixed order, and the two store commands commute: a cost is set
+only on a row that has none, a job that is not charged is set to zero, and of several rows naming the same
+job (a submission repeated under one `Idempotency-Key`) the second to be priced takes zero.
 
 **Events.** A changed row is published as `request_updated` with what changed (`job_status`,
 `job_finished`, `cost`). The dashboard replaces the row in place; the metrics loop does not ingest it
@@ -263,7 +274,8 @@ fingerprint in the Settings tab. Clients trust the CA; the leaf is not meant to 
 - The proxy never changes the bytes a client receives, with one enumerated exception: in a Higgsfield
   answer, the `status_url` and `cancel_url` fields are moved to the address the client used
   (`rewrite_job_urls`), and nothing else in the answer is touched. The request changes it makes are
-  enumerated too: the
+  enumerated too: the path goes out in its resolved form (dot segments resolved, as the HTTP client's URL
+  parser always sent it), and that is the form the gateway reads (`http::sent_path`); the
   OpenAI `stream_options.include_usage` rewrite on streaming requests (every listener); and on the unified
   listener only, the explicit `/anthropic/`-style prefix stripped from the path, `model` rewritten when an
   alias or a `provider/model` spelling resolved it, `/v1/…` → `/v1beta/openai/…` for OpenAI-format requests

@@ -1518,3 +1518,95 @@ async fn what_is_sent_to_higgsfield_is_scanned_and_what_it_answers_is_not() {
         "another provider's answer to such a call is scanned"
     );
 }
+
+/// The paths the mock was asked, in order.
+fn asked(mock: &Higgsfield) -> Vec<String> {
+    mock.calls()
+        .iter()
+        .map(|call| format!("{} {}", call.method, call.path))
+        .collect()
+}
+
+/// A dot segment never turns the estimate into a submission. The HTTP client resolves the URL it is
+/// given, so were `/%2e%2e/z-image/turbo` read as an endpoint of that name, the estimate's own URL,
+/// `/estimate/%2e%2e/z-image/turbo`, would resolve to the model's endpoint and the generation would be
+/// submitted, and charged, a second time. The path is read resolved, so the endpoint is the model's and
+/// the estimate goes where estimates go.
+#[tokio::test]
+async fn a_dot_segment_never_turns_the_estimate_into_a_submission() {
+    let key = [("Authorization", KEY), ("Content-Type", "application/json")];
+    let prompt = r#"{"prompt":"a lighthouse"}"#;
+
+    // A listener of Higgsfield's own.
+    for spelling in [
+        "/%2e%2e/z-image/turbo",
+        "/../z-image/turbo",
+        "/x/.%2E/z-image/turbo",
+        "/z-image/./turbo",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = gateway_core::store::open(&dir.path().join("t.db"))
+            .await
+            .unwrap();
+        let session_id = store.writer.start_session("test").await.unwrap();
+        let mut fx = own_listener(Options {
+            store: Some(store.writer.clone()),
+            session_id,
+            ..Default::default()
+        })
+        .await;
+        let answer = post_as_written(&fx.proxy.url, spelling, &key, prompt).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{spelling}: {answer}");
+        let record = next_record(&mut fx.proxy.events).await;
+        assert_eq!(
+            record.api_format,
+            ApiFormat::HiggsfieldGenerate,
+            "{spelling}"
+        );
+        assert_eq!(
+            record.model_requested.as_deref(),
+            Some("z-image/turbo"),
+            "{spelling}"
+        );
+        assert_eq!(record.path, "/z-image/turbo", "{spelling}");
+        let (row, change) = next_update(&mut fx.updates).await;
+        assert_eq!(change, RecordChange::Cost, "{spelling}");
+        assert_eq!(row.actual_cost_usd, Some(0.0125), "{spelling}");
+        assert_eq!(
+            asked(&fx.higgsfield),
+            ["POST /z-image/turbo", "POST /estimate/z-image/turbo"],
+            "{spelling}: one submission, one estimate"
+        );
+    }
+
+    // Under the prefix, a dot segment after it is resolved the same way.
+    let (mut fx, _store, _dir) = stored(Options::default()).await;
+    let spelling = "/higgsfield/x/%2e%2e/z-image/turbo";
+    let answer = post_as_written(&fx.proxy.url, spelling, &key, prompt).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let record = next_record(&mut fx.proxy.events).await;
+    assert_eq!(record.backend, Backend::Higgsfield);
+    assert_eq!(record.model_requested.as_deref(), Some("z-image/turbo"));
+    assert_eq!(record.path, "/higgsfield/z-image/turbo");
+    let (_, change) = next_update(&mut fx.updates).await;
+    assert_eq!(change, RecordChange::Cost);
+    assert_eq!(
+        asked(&fx.higgsfield),
+        ["POST /z-image/turbo", "POST /estimate/z-image/turbo"]
+    );
+
+    // One that climbs out of the prefix leaves a path without it, which is not Higgsfield's: the request
+    // goes where a path of that shape goes on this listener, and Higgsfield is asked nothing.
+    let (mut fx, _store, _dir) = stored(Options::default()).await;
+    let _ = post_as_written(
+        &fx.proxy.url,
+        "/higgsfield/%2e%2e/z-image/turbo",
+        &key,
+        prompt,
+    )
+    .await;
+    let record = next_record(&mut fx.proxy.events).await;
+    assert_ne!(record.backend, Backend::Higgsfield);
+    assert_eq!(record.path, "/z-image/turbo");
+    assert!(asked(&fx.higgsfield).is_empty());
+}

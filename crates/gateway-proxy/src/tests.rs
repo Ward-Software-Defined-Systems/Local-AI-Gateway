@@ -2155,6 +2155,87 @@ impl RequestScanner for BlockAkia {
     }
 }
 
+/// Sends a POST whose path goes on the wire as it is written here, and gives the whole answer. A URL
+/// library resolves dot segments before it sends anything; this is for paths that arrive unresolved.
+async fn post_as_written(
+    proxy_url: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = proxy_url.trim_start_matches("http://");
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw))
+        .await
+        .expect("the gateway answers and closes")
+        .unwrap();
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
+/// A path is read in the form it is sent in. The HTTP client resolves the dot segments of the URL it is
+/// given, so a chat request spelled with one reaches the backend as a chat request. It is scanned and
+/// recorded as one, not carried past the scan as a path the gateway does not know.
+#[tokio::test]
+async fn a_path_is_read_in_the_form_it_is_sent_in() {
+    for spelling in [
+        "/v1/x/../chat/completions",
+        "/v1/./chat/completions",
+        "/v1/x/%2e%2e/chat/completions",
+        "/v1/x/%2E./chat/completions",
+        "/v1/%2e/chat/completions",
+    ] {
+        let (router, seen) = recording_mock("lmstudio");
+        let mut proxy = spawn_proxy(
+            router,
+            Options {
+                scanner: Some(Arc::new(BlockAkia {
+                    calls: AtomicUsize::new(0),
+                })),
+                ..Default::default()
+            },
+        )
+        .await;
+        let secret = r#"{"model":"m","messages":[{"role":"user","content":"my key is AKIAIOSFODNN7EXAMPLE"}]}"#;
+        let answer = post_as_written(&proxy.url, spelling, &[], secret).await;
+        assert!(answer.starts_with("HTTP/1.1 403"), "{spelling}: {answer}");
+        let record = next_record(&mut proxy.events).await;
+        assert_eq!(record.api_format, ApiFormat::OpenAiChat, "{spelling}");
+        assert_eq!(record.path, "/v1/chat/completions", "{spelling}");
+        assert_eq!(
+            record.outcome,
+            Outcome::Blocked {
+                rule_id: "aws-access-key-id".into()
+            },
+            "{spelling}"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "{spelling}: nothing left");
+
+        let plain = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+        let answer = post_as_written(&proxy.url, spelling, &[], plain).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{spelling}: {answer}");
+        let record = next_record(&mut proxy.events).await;
+        assert_eq!(record.api_format, ApiFormat::OpenAiChat, "{spelling}");
+        assert_eq!(record.model_requested.as_deref(), Some("m"), "{spelling}");
+        assert_eq!(
+            last_seen(&seen).path,
+            "/v1/chat/completions",
+            "{spelling}: the backend is sent the path the gateway read"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_blocked_request_gets_403_and_never_reaches_the_backend() {
     let hits = Arc::new(AtomicUsize::new(0));

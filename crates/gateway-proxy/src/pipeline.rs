@@ -102,7 +102,8 @@ impl RequestMeta {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string)
         };
-        let path = req.uri().path().to_string();
+        // Read as it will be sent: the prefix, the format and the scan are decided from this form.
+        let path = http::sent_path(req.uri().path());
         let query = req.uri().query().map(str::to_string);
         // A fixed listener's choice is final. The unified listener settles what the path alone decides (an
         // explicit prefix, a provider-specific family) and otherwise starts from the default backend until

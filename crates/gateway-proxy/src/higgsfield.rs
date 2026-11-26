@@ -83,9 +83,17 @@ pub fn is_terminal(status: &str) -> bool {
 /// model), none of them empty, and does not begin with one of the API's own names. The API publishes no
 /// list of its endpoints to check against, so the shape is all there is: a path of this shape that turns
 /// out not to be a generation is recorded as one whose answer named no job.
+///
+/// An id holds nothing a URL parser would resolve instead of keeping (a dot segment in any spelling, a
+/// backslash). The pipeline reads a path resolved already (`http::sent_path`), so none arrives that way;
+/// the id is also put into another URL, the estimate's, and one that resolved there would name another
+/// address than this endpoint's.
 pub fn endpoint_id(path: &str) -> Option<&str> {
     let id = path.trim_matches('/');
     if id.len() > MAX_MODEL_NAME || id.chars().any(char::is_control) {
+        return None;
+    }
+    if id.contains('\\') || id.split('/').any(is_dot_segment) {
         return None;
     }
     let mut segments = id.split('/');
@@ -101,6 +109,13 @@ pub fn endpoint_id(path: &str) -> Option<&str> {
         rest += 1;
     }
     (rest >= 1).then_some(id)
+}
+
+/// A path segment that a URL parser resolves instead of keeping: `.`, `..`, and the spellings of either
+/// with a percent-encoded dot (`%2e`, `.%2E`, `%2e%2e`).
+fn is_dot_segment(segment: &str) -> bool {
+    let plain = segment.replace("%2e", ".").replace("%2E", ".");
+    plain == "." || plain == ".."
 }
 
 /// What an answer of the API says about a request: the submission's receipt and a status read share the
@@ -368,7 +383,7 @@ const ESTIMATE_TIMEOUT: Duration = Duration::from_secs(10);
 /// submission it prices, with the same body (which the DLP scan has passed) and the client's own
 /// credential, which is held for this call and dropped with it.
 pub struct CostProbe {
-    url: String,
+    url: reqwest::Url,
     headers: HeaderMap,
     body: Bytes,
 }
@@ -385,6 +400,7 @@ impl CostProbe {
             return None;
         }
         let endpoint = endpoint_id(&meta.forward_path)?;
+        let url = estimate_url(&meta.upstream, endpoint)?;
         let mut headers = HeaderMap::new();
         for name in [
             header::AUTHORIZATION,
@@ -405,11 +421,23 @@ impl CostProbe {
             HeaderValue::from_static("application/json"),
         );
         Some(CostProbe {
-            url: format!("{}/estimate/{endpoint}", meta.upstream),
+            url,
             headers,
             body: body.clone(),
         })
     }
+}
+
+/// Where the estimate for `endpoint` is asked: `{upstream}/estimate/{endpoint}`, and only when that is the
+/// address the HTTP client will read out of it. The same body sent to the model's own endpoint is a
+/// generation, so a URL that resolved to anything but the estimate's path is not asked at all.
+fn estimate_url(upstream: &str, endpoint: &str) -> Option<reqwest::Url> {
+    let base = reqwest::Url::parse(upstream).ok()?;
+    let url = reqwest::Url::parse(&format!("{upstream}/estimate/{endpoint}")).ok()?;
+    let path = format!("{}/estimate/{endpoint}", base.path().trim_end_matches('/'));
+    let same_origin = url.origin() == base.origin();
+    (same_origin && url.path() == path && url.query().is_none() && url.fragment().is_none())
+        .then_some(url)
 }
 
 /// Whether a submission whose answer said `status` is one to ask the price of: a request that has already
@@ -429,7 +457,7 @@ pub async fn estimate(st: ProxyState, id: Uuid, probe: CostProbe) {
     let answer = st
         .ctx
         .client_for(Backend::Higgsfield)
-        .post(&probe.url)
+        .post(probe.url)
         .headers(probe.headers)
         .body(probe.body)
         .timeout(ESTIMATE_TIMEOUT)
@@ -688,6 +716,69 @@ mod tests {
             None,
             "longer than a model name is kept"
         );
+    }
+
+    #[test]
+    fn an_endpoint_id_holds_nothing_a_url_parser_would_resolve() {
+        for path in [
+            "/../z-image/turbo",
+            "/%2e%2e/z-image/turbo",
+            "/%2E%2E/z-image/turbo",
+            "/.%2e/z-image/turbo",
+            "/%2E./z-image/turbo",
+            "/z-image/../turbo",
+            "/z-image/turbo/..",
+            "/./z-image/turbo",
+            "/z-image/%2e/turbo",
+            "/z-image/turbo/.",
+            r"/z-image\turbo/x",
+            r"/z-image/turbo\..\x",
+        ] {
+            assert_eq!(endpoint_id(path), None, "{path:?}");
+        }
+        // A dot inside a name is a name: versions are written with them.
+        for path in [
+            "/xai/grok-imagine-image-2.0",
+            "/ideogram/v4.0",
+            "/a/...",
+            "/a/..b",
+            "/a/.hidden",
+            "/a/b%2e",
+        ] {
+            assert!(endpoint_id(path).is_some(), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn an_estimate_is_asked_at_its_own_path_or_not_at_all() {
+        let url = |upstream: &str, endpoint: &str| {
+            estimate_url(upstream, endpoint).map(|url| url.to_string())
+        };
+        assert_eq!(
+            url("https://api.higgsfield.ai", "z-image/turbo").as_deref(),
+            Some("https://api.higgsfield.ai/estimate/z-image/turbo")
+        );
+        assert_eq!(
+            url("http://127.0.0.1:44010/base", "xai/grok-imagine-image-2.0").as_deref(),
+            Some("http://127.0.0.1:44010/base/estimate/xai/grok-imagine-image-2.0")
+        );
+        // Whatever would resolve to another address is not asked: `../z-image/turbo` under `/estimate/`
+        // is the model's own endpoint, where the same body is a generation.
+        for endpoint in [
+            "../z-image/turbo",
+            "%2e%2e/z-image/turbo",
+            "z-image/./turbo",
+            r"z-image\turbo",
+            "z-image/turbo?x=1",
+            "z-image/turbo#x",
+        ] {
+            assert_eq!(
+                url("https://api.higgsfield.ai", endpoint),
+                None,
+                "{endpoint:?}"
+            );
+        }
+        assert_eq!(url("not a url", "z-image/turbo"), None);
     }
 
     #[test]

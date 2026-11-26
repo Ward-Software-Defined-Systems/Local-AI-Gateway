@@ -40,6 +40,25 @@ pub fn connection_tokens(headers: &HeaderMap) -> Vec<String> {
         .collect()
 }
 
+/// A request's path in the form it is sent upstream in. The upstream URL is parsed by the HTTP client, and
+/// a URL parser does not keep a path as it was written: it resolves dot segments (`..`, `%2e%2e`, `.%2E`),
+/// reads a backslash as a slash and escapes what a path may not hold. So `/v1/x/../chat/completions`
+/// reaches the backend as `/v1/chat/completions`.
+///
+/// Everything the gateway decides from a path (the provider prefix, the format, whether the body is
+/// scanned, a Higgsfield endpoint) it decides from this form, so the request it read is the request the
+/// backend receives. The client's own parser does the work here, which leaves no second reading of the
+/// rules to drift from the first. A path that is no origin-form path (`*`) is left as it is.
+pub fn sent_path(path: &str) -> String {
+    if !path.starts_with('/') {
+        return path.to_string();
+    }
+    match reqwest::Url::parse(&format!("http://gateway.invalid{path}")) {
+        Ok(url) => url.path().to_string(),
+        Err(_) => path.to_string(),
+    }
+}
+
 /// The address the client reached this listener at, as a base URL without a trailing slash:
 /// `https://gateway.lan:4000/higgsfield`. The scheme is the listener's own; the authority is the one the
 /// request named (the request target's under HTTP/2, the `Host` header otherwise); `prefix` is the
@@ -657,6 +676,55 @@ mod tests {
             crate::rejection::error_summary(&body).as_deref(),
             Some("request blocked by gateway DLP policy (rule aws-access-key-id)")
         );
+    }
+
+    /// A path is read as the HTTP client sends it: what that client's URL parser resolves, this resolves,
+    /// and what it keeps, this keeps.
+    #[test]
+    fn a_path_is_taken_in_the_form_the_client_sends_it_in() {
+        for (written, sent) in [
+            ("/v1/x/../chat/completions", "/v1/chat/completions"),
+            ("/v1/./chat/completions", "/v1/chat/completions"),
+            ("/v1/x/%2e%2e/chat/completions", "/v1/chat/completions"),
+            ("/v1/x/%2E%2E/chat/completions", "/v1/chat/completions"),
+            ("/v1/x/.%2e/chat/completions", "/v1/chat/completions"),
+            ("/v1/x/%2E./chat/completions", "/v1/chat/completions"),
+            ("/v1/%2e/chat/completions", "/v1/chat/completions"),
+            ("/higgsfield/../z-image/turbo", "/z-image/turbo"),
+            ("/../../z-image/turbo", "/z-image/turbo"),
+            ("/v1/models/..", "/v1/"),
+            (r"/v1\chat\completions", "/v1/chat/completions"),
+            (r"/higgsfield\..\z-image/turbo", "/z-image/turbo"),
+        ] {
+            assert_eq!(sent_path(written), sent, "{written:?}");
+            assert_eq!(
+                sent_path(sent),
+                sent,
+                "{sent:?} is in its sent form already"
+            );
+            // The check that matters: the client, given the URL, sends this path and no other.
+            let url = reqwest::Url::parse(&format!("http://upstream.test:1234{written}")).unwrap();
+            assert_eq!(url.path(), sent_path(written), "{written:?}");
+        }
+        // What a URL parser keeps is kept: an empty segment, an encoded slash, a dot inside a name, a
+        // colon, a trailing slash.
+        for kept in [
+            "/",
+            "/v1/chat/completions",
+            "/v1//models",
+            "/v1/models/",
+            "/models/z-image%2Fturbo",
+            "/xai/grok-imagine-image-2.0",
+            "/v1beta/models/gemini-3.5-flash:generateContent",
+            "/a/...",
+            "/a/..b/.c",
+            "/api/v0/models/qwen%2Fqwen3.6-27b",
+        ] {
+            assert_eq!(sent_path(kept), kept, "{kept:?}");
+        }
+        // Not an origin-form path: left alone.
+        assert_eq!(sent_path("*"), "*");
+        assert_eq!(sent_path(""), "");
     }
 
     /// The base a URL handed back to a client is built on: the listener's scheme, the host the client
