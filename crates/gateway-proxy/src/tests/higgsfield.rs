@@ -1417,6 +1417,7 @@ async fn an_estimate_that_cannot_be_had_leaves_the_request_unpriced() {
             "{unusable:?}"
         );
         assert_eq!(fx.higgsfield.estimates().len(), 1, "asked once, not again");
+        store.writer.checkpoint().await.unwrap();
         let id = submission.id;
         let stored = store
             .reads

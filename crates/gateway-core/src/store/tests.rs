@@ -74,6 +74,13 @@ fn record(
     }
 }
 
+/// Returns once everything sent to the writer so far is committed. `persist_request` only queues its
+/// write, which is what the proxy needs of it, so a test that reads next would race the writer's thread:
+/// it asks for a reply first, and a reply comes after the commit.
+async fn committed(store: &super::Store) {
+    store.writer.checkpoint().await.unwrap();
+}
+
 #[tokio::test]
 async fn cloud_spend_and_group_scopes_separate_the_providers_from_the_local_servers() {
     let dir = tempfile::tempdir().unwrap();
@@ -130,6 +137,7 @@ async fn cloud_spend_and_group_scopes_separate_the_providers_from_the_local_serv
             .await
             .unwrap();
     }
+    committed(&store).await;
     let from = Utc::now() - Duration::hours(1);
     let to = Utc::now() + Duration::hours(1);
     let spend = store
@@ -213,6 +221,7 @@ async fn the_routing_decision_and_real_cost_round_trip() {
         .persist_request(rec.clone(), Vec::new(), Vec::new())
         .await
         .unwrap();
+    committed(&store).await;
     let id = rec.id;
     let detail = store
         .reads
@@ -300,6 +309,7 @@ async fn a_job_and_its_pending_mark_round_trip() {
             .await
             .unwrap();
     }
+    committed(&store).await;
     for rec in [&submission, &poll, &plain] {
         let id = rec.id;
         let detail = store
@@ -424,6 +434,7 @@ async fn a_job_moves_through_its_statuses_and_ends_once() {
         )
         .await
         .unwrap();
+    committed(&store).await;
     assert_eq!(rows_matching(&store, "queued").await, [submission.id]);
 
     let changed = store
@@ -1337,7 +1348,7 @@ async fn hardware_samples_roll_up_by_minute() {
             .await
             .unwrap();
     }
-    store.writer.checkpoint().await.unwrap(); // a reply after the inserts: they are committed
+    committed(&store).await;
 
     let raw = store
         .reads
