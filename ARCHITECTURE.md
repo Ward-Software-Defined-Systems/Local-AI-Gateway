@@ -206,7 +206,10 @@ job (a submission repeated under one `Idempotency-Key`) the second to be priced 
 
 **Events.** A changed row is published as `request_updated` with what changed (`job_status`,
 `job_finished`, `cost`). The dashboard replaces the row in place; the metrics loop does not ingest it
-again and logs a feed line for a finished job; the alert dispatcher ignores it.
+again and logs a feed line for a finished job; the alert dispatcher ignores it. The dashboard keeps the
+last snapshot it is told, and a row's two changes (the job's end, the cost) come from two tasks, so each
+is sent to the store and published as one turn under a lock (`higgsfield::in_turn`): the order of the
+publishing is the order of the store, and the last snapshot is the row as it stands.
 
 ## DLP engine
 

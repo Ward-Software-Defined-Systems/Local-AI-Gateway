@@ -207,6 +207,9 @@ pub struct ProxyContext {
     pub session_id: i64,
     pub backends: Arc<BackendsState>,
     inflight: Mutex<BTreeMap<Uuid, InflightRequest>>,
+    /// Held while a change to a written row is sent to the store and told to the dashboard, so that
+    /// changes are told in the order they were made (`higgsfield::in_turn`).
+    pub(crate) row_updates: tokio::sync::Mutex<()>,
     /// Open WebSocket tunnels, so shutdown can wait for them.
     pub tunnels: TaskTracker,
 }
@@ -245,6 +248,7 @@ impl ProxyContext {
             session_id,
             backends,
             inflight: Mutex::new(BTreeMap::new()),
+            row_updates: tokio::sync::Mutex::new(()),
             tunnels: TaskTracker::new(),
         }))
     }

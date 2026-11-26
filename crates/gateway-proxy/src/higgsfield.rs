@@ -358,6 +358,24 @@ fn job_update(
     }
 }
 
+/// Makes one change to a written row and tells what came of it, as a single turn: `change` is the command
+/// to the store, `tell` gets its reply.
+///
+/// A row can have two changes under way at once, each from a task of its own: the job's end from a
+/// status read and the cost from the estimate. The store applies them in the order they were sent, but
+/// each task tells the dashboard of the row as its own change left it, when that task next runs, and a
+/// dashboard keeps the last snapshot it is told. Told in the other order, the older one would stand
+/// until the page is reloaded. Under `turns` a change is not sent before the one ahead of it has been
+/// told, so the order of the telling is the order of the store.
+async fn in_turn<T>(
+    turns: &tokio::sync::Mutex<()>,
+    change: impl Future<Output = T>,
+    tell: impl FnOnce(T),
+) {
+    let _turn = turns.lock().await;
+    tell(change.await);
+}
+
 /// Applies `update` to the row of the request that submitted the job and tells the dashboard of each row
 /// it changed. In a task of its own: the reply comes after the store's commit, and the client's answer
 /// does not wait for it.
@@ -365,22 +383,27 @@ fn follow(st: &ProxyState, update: JobUpdate) {
     let Some(store) = st.ctx.store.clone() else {
         return;
     };
-    let events = st.ctx.events.clone();
+    let ctx = st.ctx.clone();
     tokio::spawn(async move {
         let change = if update.terminal {
             RecordChange::JobFinished
         } else {
             RecordChange::JobStatus
         };
-        match store.update_job(update).await {
-            Ok(records) => {
-                for record in records {
-                    let record = Box::new(record);
-                    publish(&events, GatewayEvent::RequestUpdated { record, change });
+        in_turn(
+            &ctx.row_updates,
+            store.update_job(update),
+            |updated| match updated {
+                Ok(records) => {
+                    for record in records {
+                        let record = Box::new(record);
+                        publish(&ctx.events, GatewayEvent::RequestUpdated { record, change });
+                    }
                 }
-            }
-            Err(err) => warn!(error = %format!("{err:#}"), "could not update a job's record"),
-        }
+                Err(err) => warn!(error = %format!("{err:#}"), "could not update a job's record"),
+            },
+        )
+        .await;
     });
 }
 
@@ -494,7 +517,8 @@ pub async fn estimate(st: ProxyState, id: Uuid, probe: CostProbe) {
         warn!(request = %id, "Higgsfield's estimate could not be read; the request has no cost");
         return;
     };
-    match store.set_request_cost(id, usd).await {
+    let cost = store.set_request_cost(id, usd);
+    in_turn(&st.ctx.row_updates, cost, |priced| match priced {
         Ok(Some(record)) => publish(
             &st.ctx.events,
             GatewayEvent::RequestUpdated {
@@ -507,7 +531,8 @@ pub async fn estimate(st: ProxyState, id: Uuid, probe: CostProbe) {
         Err(err) => {
             warn!(request = %id, error = %format!("{err:#}"), "could not record a request's cost")
         }
-    }
+    })
+    .await;
 }
 
 /// The amount an estimate names: `{"usd": "0.094"}`, a decimal string in the reference's example, and a
@@ -729,6 +754,32 @@ mod tests {
             None,
             "longer than a model name is kept"
         );
+    }
+
+    /// Two changes to one row, each from a task of its own: the one begun first is told first, however
+    /// long the store takes over it. Without the turn the quick one would be told first, and a dashboard
+    /// that keeps the last snapshot would be left with the older one.
+    #[tokio::test]
+    async fn changes_to_a_row_are_told_in_the_order_they_were_begun() {
+        let turns = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let change = |what: &'static str, takes: Duration| {
+            let (turns, told) = (turns.clone(), told.clone());
+            tokio::spawn(async move {
+                let stored = async move {
+                    tokio::time::sleep(takes).await;
+                    what
+                };
+                in_turn(&turns, stored, |what| told.lock().unwrap().push(what)).await;
+            })
+        };
+        let end = change("the job's end", Duration::from_millis(40));
+        // The first change has begun: it holds the turn and waits for the store.
+        tokio::task::yield_now().await;
+        let cost = change("the cost", Duration::ZERO);
+        end.await.unwrap();
+        cost.await.unwrap();
+        assert_eq!(*told.lock().unwrap(), ["the job's end", "the cost"]);
     }
 
     #[test]
