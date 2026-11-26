@@ -1750,3 +1750,60 @@ async fn a_status_read_whose_client_hangs_up_still_ends_the_job() {
     assert_eq!(read.api_format, ApiFormat::Passthrough);
     assert_eq!(fx.proxy.ctx.inflight_count(), 0);
 }
+
+/// A submission whose client goes before Higgsfield has answered is dropped like any other call and
+/// recorded as the client's abort. Nothing came back to name a job, so the row is not one: Higgsfield may
+/// have accepted the generation all the same, and the gateway does not claim to know. No estimate is
+/// asked for it.
+#[tokio::test]
+async fn a_submission_abandoned_before_higgsfield_answers_is_the_clients_abort_and_no_job() {
+    let backend = slow_backend(Duration::from_millis(1500));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let asked2 = asked.clone();
+    let counted = backend.router.layer(axum::middleware::from_fn(
+        move |req: Request, next: axum::middleware::Next| {
+            let asked = asked2.clone();
+            async move {
+                asked.fetch_add(1, Ordering::SeqCst);
+                next.run(req).await
+            }
+        },
+    ));
+    let mut proxy = spawn_proxy(
+        counted,
+        Options {
+            backend: Backend::Higgsfield,
+            ..Default::default()
+        },
+    )
+    .await;
+    let body = r#"{"prompt":"a lighthouse"}"#;
+    let client = send_and_hold(
+        &proxy.url,
+        format!(
+            "POST /z-image/turbo HTTP/1.1\r\nHost: gateway\r\nAuthorization: {KEY}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    backend.asked.notified().await;
+    drop(client);
+    let record = next_record(&mut proxy.events).await;
+    assert_eq!(record.backend, Backend::Higgsfield);
+    assert_eq!(record.api_format, ApiFormat::HiggsfieldGenerate);
+    assert_eq!(record.model_requested.as_deref(), Some("z-image/turbo"));
+    assert_eq!(record.outcome, Outcome::ClientAborted);
+    assert_eq!(record.status, None);
+    assert_eq!(record.job_id, None, "no receipt came to name one");
+    assert!(!record.job_pending);
+    assert_eq!(record.actual_cost_usd, None);
+    assert_eq!(proxy.ctx.inflight_count(), 0);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        1,
+        "the submission and nothing after it: no estimate for a request with no receipt"
+    );
+    assert!(!backend.finished.load(Ordering::SeqCst));
+}

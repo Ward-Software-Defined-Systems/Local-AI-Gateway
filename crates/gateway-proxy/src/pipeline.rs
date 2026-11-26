@@ -6,6 +6,10 @@
 //! that owns the upstream stream is what makes client aborts propagate (dropping the stream cancels the
 //! generation) and what keeps draining for the usage trailer when a client hangs up right after the
 //! finish frame, which agent clients routinely do.
+//!
+//! Before the head of an answer there is no driver yet. A client that hangs up then makes hyper drop the
+//! handler, and the call upstream with it, which is how the backend learns to stop; `Waiting` records
+//! the request in the handler's place, so that it too ends in a record and leaves nothing in flight.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -367,6 +371,127 @@ async fn merged_models_response(st: &ProxyState, meta: &RequestMeta) -> Response
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
+/// Stands in for a handler that is dropped while it waits for the backend.
+///
+/// hyper drops the handler of a client that has gone, and whatever the handler was waiting for goes with
+/// it. The call upstream is dropped, which is how a backend learns to stop working for nobody. But so was
+/// everything that would have recorded the request: it left no record, and its in-flight entry stayed
+/// until the gateway was restarted. A handler therefore keeps one of these from the moment it calls the
+/// backend until it has an answer to act on (`answered`). Dropped before that, it records the request as
+/// the client's abort and clears the entry, from a task of its own, since nothing can be awaited in a
+/// drop.
+///
+/// It does not keep the call alive. A request whose client has gone is not carried to its end here: the
+/// backend may or may not have acted on it, and the record says only that the client left.
+pub(crate) struct Waiting {
+    st: ProxyState,
+    /// The request, until the handler has its answer.
+    meta: Option<RequestMeta>,
+    kind: RequestKind,
+    kept: Kept,
+}
+
+/// What a request that was abandoned is recorded with.
+enum Kept {
+    /// A buffered, scanned request: the copy of its body (and whether that copy was redacted) and what
+    /// the scan found, which its record has either way.
+    Scanned {
+        stored_request: Option<(Vec<u8>, bool)>,
+        findings: Vec<Finding>,
+    },
+    /// A passthrough exchange or an upgrade: metadata, and only when such an exchange is recorded.
+    Metadata { recorded: bool },
+}
+
+/// What an abandoned request's record says of how it ended.
+const LEFT_BEFORE_THE_ANSWER: &str = "the client left before the backend answered";
+
+impl Waiting {
+    /// For a request that was buffered and scanned. The body's copy and the findings are handed back by
+    /// `answered` when the backend does answer.
+    fn scanned(
+        st: &ProxyState,
+        meta: &RequestMeta,
+        stored_request: Option<(Vec<u8>, bool)>,
+        findings: Vec<Finding>,
+    ) -> Self {
+        Self {
+            st: st.clone(),
+            meta: Some(meta.clone()),
+            kind: RequestKind::Http,
+            kept: Kept::Scanned {
+                stored_request,
+                findings,
+            },
+        }
+    }
+
+    /// For a passthrough exchange or an upgrade; `recorded` is whether its end is recorded at all.
+    pub(crate) fn metadata(
+        st: &ProxyState,
+        meta: &RequestMeta,
+        kind: RequestKind,
+        recorded: bool,
+    ) -> Self {
+        Self {
+            st: st.clone(),
+            meta: Some(meta.clone()),
+            kind,
+            kept: Kept::Metadata { recorded },
+        }
+    }
+
+    /// The backend answered, or the call to it failed: the handler ends the request itself from here.
+    /// Gives back what a scanned request was keeping.
+    pub(crate) fn answered(mut self) -> (Option<(Vec<u8>, bool)>, Vec<Finding>) {
+        self.meta = None;
+        match &mut self.kept {
+            Kept::Scanned {
+                stored_request,
+                findings,
+            } => (stored_request.take(), std::mem::take(findings)),
+            Kept::Metadata { .. } => (None, Vec::new()),
+        }
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let Some(meta) = self.meta.take() else {
+            return;
+        };
+        let st = self.st.clone();
+        let kind = self.kind;
+        let kept = std::mem::replace(&mut self.kept, Kept::Metadata { recorded: false });
+        // Without a runtime the process is on its way down, and there is nothing to record into.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            st.ctx.inflight_remove(meta.id);
+            return;
+        };
+        runtime.spawn(async move {
+            debug!(request = %meta.id, backend = %meta.backend, "the client left before the backend answered");
+            let left = Some(LEFT_BEFORE_THE_ANSWER.to_string());
+            match kept {
+                Kept::Scanned {
+                    stored_request,
+                    findings,
+                } => {
+                    let failure = Failure {
+                        status: None,
+                        outcome: Outcome::ClientAborted,
+                        error_summary: left,
+                    };
+                    finish_failed(&st, meta, failure, stored_request, None, findings).await;
+                }
+                Kept::Metadata { recorded: true } => {
+                    finish_simple(&st, meta, kind, None, Outcome::ClientAborted, left, 0).await;
+                }
+                Kept::Metadata { recorded: false } => st.ctx.inflight_remove(meta.id),
+            }
+        });
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // passthrough
 // ---------------------------------------------------------------------------------------------------------
@@ -396,15 +521,17 @@ async fn passthrough_send(
     let url = meta.upstream_url();
     let mut headers = http::forwardable(&parts.headers, strip_length);
     headers.insert("x-request-id", request_id_value(meta.id));
-    let upstream = match st
+    let waiting = Waiting::metadata(&st, &meta, RequestKind::Http, meta.flags.record_passthrough);
+    let sent = st
         .ctx
         .client_for(meta.backend)
         .request(parts.method.clone(), &url)
         .headers(headers)
         .body(upstream_body)
         .send()
-        .await
-    {
+        .await;
+    waiting.answered();
+    let upstream = match sent {
         Ok(resp) => resp,
         Err(err) => {
             warn!(request = %meta.id, url = %http::redact_url(&url), error = %err.without_url(), "upstream request failed");
@@ -668,7 +795,7 @@ async fn inference(st: ProxyState, mut meta: RequestMeta, req: Request) -> Respo
             &st,
             meta,
             Failure {
-                status: err.status().as_u16(),
+                status: Some(err.status().as_u16()),
                 outcome: Outcome::Blocked {
                     rule_id: rule_id.clone(),
                 },
@@ -701,24 +828,28 @@ async fn inference(st: ProxyState, mut meta: RequestMeta, req: Request) -> Respo
         headers.remove(header::ACCEPT_ENCODING);
     }
     headers.insert("x-request-id", request_id_value(meta.id));
-    let upstream = match st
+    // From here the handler waits for the backend, which can be long. If the client goes meanwhile the
+    // handler is dropped, and `waiting` records the request in its place.
+    let waiting = Waiting::scanned(&st, &meta, stored_request, scan.findings);
+    let sent = st
         .ctx
         .client_for(meta.backend)
         .request(parts.method.clone(), &url)
         .headers(headers)
         .body(forward_body)
         .send()
-        .await
-    {
+        .await;
+    let upstream = match sent {
         Ok(resp) => resp,
         Err(err) => {
+            let (stored_request, findings) = waiting.answered();
             warn!(request = %meta.id, url = %http::redact_url(&url), error = %err.without_url(), "upstream request failed");
             return fail_gateway(
                 &st,
                 meta,
                 ProxyError::UpstreamUnreachable,
                 stored_request,
-                scan.findings,
+                findings,
             )
             .await;
         }
@@ -733,7 +864,9 @@ async fn inference(st: ProxyState, mut meta: RequestMeta, req: Request) -> Respo
     // A redirect only reaches here from a cloud provider (the local client follows them); it is passed
     // through like an error, Location header and all, so the client decides whether to follow it.
     if !status.is_success() {
+        // Still waited for under `waiting`: the rest of an error answer is read here, in the handler.
         let error_body = collect_capped(upstream.bytes_stream(), ERROR_BODY_CAP).await;
+        let (stored_request, findings) = waiting.answered();
         let summary = rejection::error_summary(&error_body);
         // LM Studio refuses an oversized prompt with 400 on its chat and completion routes and 500 on
         // /v1/messages and /v1/responses; the message decides, not the status.
@@ -771,18 +904,20 @@ async fn inference(st: ProxyState, mut meta: RequestMeta, req: Request) -> Respo
             &st,
             meta,
             Failure {
-                status: status.as_u16(),
+                status: Some(status.as_u16()),
                 outcome,
                 error_summary: summary,
             },
             stored_request,
             stored_response,
-            scan.findings,
+            findings,
         )
         .await;
         return response;
     }
 
+    // The head of an answer has come: from here the driver's task ends the request, client or no client.
+    let (stored_request, findings) = waiting.answered();
     // Higgsfield has accepted a generation: what it costs is asked once the record is written. The
     // probe is made here, where the client's own headers and the scanned body still are.
     let cost_probe = (meta.api_format == ApiFormat::HiggsfieldGenerate)
@@ -800,7 +935,7 @@ async fn inference(st: ProxyState, mut meta: RequestMeta, req: Request) -> Respo
                 response_headers: http::redact_headers(&resp_headers),
                 response_content_type: content_type,
                 stored_request,
-                request_findings: scan.findings,
+                request_findings: findings,
                 parser,
                 // A zero cap keeps nothing but still counts every byte for `response_bytes`.
                 capture: BodyCapture::new(if capture_bodies {
@@ -1274,8 +1409,8 @@ fn loaded_context_length(models: &[ModelInfo], model: Option<&str>) -> Option<u6
 
 /// How a request ended without a parsed response, and what the client received.
 struct Failure {
-    /// The status the client received.
-    status: u16,
+    /// The status the client received; none when it left before there was one.
+    status: Option<u16>,
     outcome: Outcome,
     error_summary: Option<String>,
 }
@@ -1295,7 +1430,6 @@ async fn finish_failed(
         outcome,
         error_summary,
     } = failure;
-    let status = Some(status);
     let mut bodies = Vec::new();
     if let Some((stored, redacted)) = stored_request {
         bodies.push(stored_body(
@@ -1361,7 +1495,7 @@ async fn fail_gateway(
         st,
         meta,
         Failure {
-            status: err.status().as_u16(),
+            status: Some(err.status().as_u16()),
             outcome: Outcome::Failed {
                 status: err.status().as_u16(),
                 source: FailureSource::Gateway,

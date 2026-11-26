@@ -2497,4 +2497,192 @@ async fn the_timeline_and_first_byte_are_recorded_for_streams() {
     );
 }
 
+/// A backend that takes its time over the head of its answer. `asked` is told when a request has reached
+/// it; `finished` is set if it gets as far as answering, which a backend whose caller has gone does not.
+struct SlowBackend {
+    router: Router,
+    asked: Arc<tokio::sync::Notify>,
+    finished: Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn slow_backend(takes: Duration) -> SlowBackend {
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (asked2, finished2) = (asked.clone(), finished.clone());
+    let router = Router::new().fallback(any(move |req: Request| {
+        let (asked, finished) = (asked2.clone(), finished2.clone());
+        async move {
+            // The whole request first: a client's upload is not what these tests cut short.
+            let _ = axum::body::to_bytes(req.into_body(), 1 << 20).await;
+            asked.notify_one();
+            tokio::time::sleep(takes).await;
+            finished.store(true, Ordering::SeqCst);
+            ([(header::CONTENT_TYPE, "application/json")], "{}")
+        }
+    }));
+    SlowBackend {
+        router,
+        asked,
+        finished,
+    }
+}
+
+/// Opens a connection, writes `request` on it and hands the socket back: a client that will hang up when
+/// the test says so.
+async fn send_and_hold(proxy_url: &str, request: String) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let addr = proxy_url.trim_start_matches("http://");
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
+/// A client that hangs up while the backend is still silent has made a request all the same. hyper drops
+/// its handler, and the call upstream with it, which is how the backend learns to stop; the request is
+/// recorded as the client's abort and its in-flight entry goes.
+#[tokio::test]
+async fn a_client_that_leaves_before_the_backend_answers_is_recorded_as_having_left() {
+    let chat = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+    let backend = slow_backend(Duration::from_millis(1500));
+    let dir = tempfile::tempdir().unwrap();
+    let store = gateway_core::store::open(&dir.path().join("t.db"))
+        .await
+        .unwrap();
+    let session_id = store.writer.start_session("test").await.unwrap();
+    let mut proxy = spawn_proxy(
+        backend.router,
+        Options {
+            store: Some(store.writer.clone()),
+            session_id,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // An inference request: buffered, scanned, sent, and then abandoned.
+    let client = send_and_hold(
+        &proxy.url,
+        format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: gateway\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{chat}",
+            chat.len()
+        ),
+    )
+    .await;
+    backend.asked.notified().await;
+    assert_eq!(proxy.ctx.inflight_count(), 1);
+    drop(client);
+    let record = next_record(&mut proxy.events).await;
+    assert_eq!(record.outcome, Outcome::ClientAborted);
+    assert_eq!(
+        record.status, None,
+        "no answer came for it to have a status"
+    );
+    assert_eq!(record.api_format, ApiFormat::OpenAiChat);
+    assert_eq!(record.model_requested.as_deref(), Some("m"));
+    assert_eq!(record.kind, RequestKind::Http);
+    assert_eq!(
+        record.error_summary.as_deref(),
+        Some("the client left before the backend answered")
+    );
+    assert!(record.is_feed_row());
+    assert_eq!(proxy.ctx.inflight_count(), 0);
+    // What it asked is kept, as for any request that was scanned.
+    store.writer.checkpoint().await.unwrap();
+    let id = record.id;
+    let kept = store
+        .reads
+        .run(move |c| gateway_core::store::read::get_body(c, id, Direction::Request))
+        .await
+        .unwrap()
+        .expect("the request body is stored");
+    assert_eq!(kept.text, chat);
+
+    // A passthrough request: metadata, as its record always is.
+    let client = send_and_hold(
+        &proxy.url,
+        "GET /api/tags HTTP/1.1\r\nHost: gateway\r\n\r\n".to_string(),
+    )
+    .await;
+    backend.asked.notified().await;
+    drop(client);
+    let record = next_record(&mut proxy.events).await;
+    assert_eq!(record.outcome, Outcome::ClientAborted);
+    assert_eq!(record.status, None);
+    assert_eq!(record.api_format, ApiFormat::Passthrough);
+    assert_eq!(record.path, "/api/tags");
+    assert_eq!(proxy.ctx.inflight_count(), 0);
+
+    // An upgrade whose handshake the backend never got to answer.
+    let client = send_and_hold(
+        &proxy.url,
+        "GET /ws HTTP/1.1\r\nHost: gateway\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            .to_string(),
+    )
+    .await;
+    backend.asked.notified().await;
+    drop(client);
+    let record = next_record(&mut proxy.events).await;
+    assert_eq!(record.kind, RequestKind::Upgrade);
+    assert_eq!(record.outcome, Outcome::ClientAborted);
+    assert_eq!(record.status, None);
+    assert_eq!(proxy.ctx.inflight_count(), 0);
+
+    assert!(
+        !backend.finished.load(Ordering::SeqCst),
+        "the calls upstream were dropped with their clients: the backend never got to answer"
+    );
+}
+
+/// A passthrough exchange that is not recorded leaves no record when its client goes either, and nothing
+/// in flight.
+#[tokio::test]
+async fn an_unrecorded_passthrough_request_that_is_abandoned_just_leaves() {
+    let backend = slow_backend(Duration::from_millis(1500));
+    let mut proxy = spawn_proxy(
+        backend.router,
+        Options {
+            record_passthrough: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    let client = send_and_hold(
+        &proxy.url,
+        "GET /api/tags HTTP/1.1\r\nHost: gateway\r\n\r\n".to_string(),
+    )
+    .await;
+    backend.asked.notified().await;
+    assert_eq!(proxy.ctx.inflight_count(), 1);
+    drop(client);
+    assert!(no_record_within(&mut proxy.events, Duration::from_millis(400)).await);
+    assert_eq!(proxy.ctx.inflight_count(), 0);
+}
+
+/// A request whose client stays is not touched by any of this: the answer comes, late, and the record is
+/// the ordinary one.
+#[tokio::test]
+async fn a_client_that_waits_for_a_slow_backend_gets_its_answer_and_one_record() {
+    let backend = slow_backend(Duration::from_millis(300));
+    let mut proxy = spawn_proxy(backend.router, Options::default()).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", proxy.url))
+        .body(r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let _ = resp.text().await.unwrap();
+    let record = next_record(&mut proxy.events).await;
+    assert_eq!(record.status, Some(200));
+    assert_ne!(record.outcome, Outcome::ClientAborted);
+    assert!(
+        no_record_within(&mut proxy.events, Duration::from_millis(300)).await,
+        "one request, one record"
+    );
+    assert_eq!(proxy.ctx.inflight_count(), 0);
+    assert!(backend.finished.load(Ordering::SeqCst));
+}
+
 mod higgsfield;

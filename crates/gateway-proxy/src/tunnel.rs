@@ -14,7 +14,9 @@ use tracing::{debug, warn};
 
 use crate::error::ProxyError;
 use crate::listener::ProxyState;
-use crate::pipeline::{RequestMeta, build_response, finish_simple, gateway_error_response};
+use crate::pipeline::{
+    RequestMeta, Waiting, build_response, finish_simple, gateway_error_response,
+};
 
 pub async fn handle(st: ProxyState, meta: RequestMeta, mut req: Request) -> Response {
     // Taken before the request is consumed: this is the handle hyper resolves once the 101 is sent.
@@ -36,16 +38,20 @@ pub async fn handle(st: ProxyState, meta: RequestMeta, mut req: Request) -> Resp
             .parse()
             .expect("uuid is a valid header value"),
     );
-    let upstream = match st
+    // The handshake is waited for under `waiting`: a client that goes before the backend has answered it
+    // drops this handler, and the upgrade is recorded as its abort.
+    let waiting = Waiting::metadata(&st, &meta, RequestKind::Upgrade, true);
+    let sent = st
         .ctx
         .client_for(meta.backend)
         .request(parts.method.clone(), &url)
         .headers(headers)
         .send()
-        .await
-    {
+        .await;
+    let upstream = match sent {
         Ok(resp) => resp,
         Err(err) => {
+            waiting.answered();
             warn!(request = %meta.id, error = %err.without_url(), "upgrade handshake to upstream failed");
             let st2 = st.clone();
             let meta2 = meta.clone();
@@ -71,6 +77,7 @@ pub async fn handle(st: ProxyState, meta: RequestMeta, mut req: Request) -> Resp
         let status = upstream.status();
         let resp_headers = upstream.headers().clone();
         let bytes = upstream.bytes().await.unwrap_or_default();
+        waiting.answered();
         debug!(request = %meta.id, %status, "upgrade refused by upstream; passing the answer through");
         let outcome = if status.is_client_error() || status.is_server_error() {
             Outcome::Failed {
@@ -99,6 +106,7 @@ pub async fn handle(st: ProxyState, meta: RequestMeta, mut req: Request) -> Resp
         return build_response(&meta, status, &resp_headers, Body::from(bytes));
     }
 
+    waiting.answered();
     let mut builder = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
     for (name, value) in upstream.headers() {
         let lower = name.as_str().to_ascii_lowercase();

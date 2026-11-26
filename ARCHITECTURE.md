@@ -181,8 +181,9 @@ is still a cancel. A submission's receipt is read as the first step of the strea
 driver's task, and the head goes to the client before it: if the client leaves while the receipt is
 arriving, the driver reads on for the rest (`SubmitParser::awaiting_trailer` is true until the object is
 whole, the same grace a language model's usage frame gets), because Higgsfield has accepted the generation
-and will charge it. What is not covered is the wait for the answer's head, on any backend (see Known
-gaps).
+and will charge it. A submission whose client leaves before the receipt's head has come is not carried:
+its call is dropped like any backend's and it is recorded as the client's abort (`pipeline::Waiting`,
+under Invariants), with no job, since nothing came back to name one.
 
 **The job URLs.** The receipt and every status name `status_url` and `cancel_url` on Higgsfield's origin.
 With `rewrite_job_urls` an answer that is JSON by its content type and not compressed is read whole
@@ -305,6 +306,15 @@ fingerprint in the Settings tab. Clients trust the CA; the leaf is not meant to 
   a request that submitted a job: `update_job` and `set_request_cost` touch its `stop_reason`,
   `job_pending`, `ended_at`, `total_ms`, `timings_estimated`, `error_summary`, `actual_cost_usd` and its
   stored response body, and nothing else. The hourly rollup is not revisited.
+- A request that reached a backend call ends in one record and leaves nothing in flight, whoever goes
+  first. Once the head of an answer has come, the driver task (`drive`) or the passthrough body's
+  `Tracked` wrapper sees the client go. Before it there is neither: hyper drops the handler of a client
+  that has gone, and the call upstream with it, which is how a backend learns to stop. `pipeline::Waiting`
+  is held across that wait (the call itself and the reading of an error answer; the handshake, for an
+  upgrade) and, dropped there, records the request as `client_aborted` with no status, its scanned body
+  and findings kept, or just lets go of a passthrough exchange that is not recorded. It never keeps a call
+  alive for a client that has gone; the two that are carried to their end are a Higgsfield status read and
+  cancel (`job_exchange`).
 - Every response from a proxy listener carries `x-local-ai-gateway: <version>`, set by a response layer in
   `listener::serve` after the handler, so it covers proxied streams (the head only; the body bytes stand),
   gateway-generated answers and refusals, and the 101 of a tunnel; a header of that name from an upstream
@@ -408,11 +418,12 @@ left out of the response scan on the reading that it is an S3 URL).
 - An error inside a 2xx stream is recorded as `failed` or `rejected` with the 200 status the client already
   received.
 - Open streams that outlive the shutdown grace are cut without a `client_aborted` record.
-- A client that hangs up before the backend has sent the head of its answer leaves no record, and its
-  in-flight entry stays until restart: hyper drops the handler while it awaits the upstream call
-  (`inference`, `passthrough_send`), and nothing there records the abandonment. Every backend, every format.
-  Dropping the call is also what tells a backend to stop, so the cure is a record written when the handler
-  is dropped, not a call that outlives its client.
+- A request whose client leaves before the backend answers is recorded as the client's abort, and what the
+  backend did with it is not known. A Higgsfield submission abandoned then may have been accepted and
+  charged; its row has no job and no cost. The record is written by a task the dropped handler leaves
+  behind (`Waiting`), so a handler that is dropped because the gateway is shutting down is recorded under
+  the same words when that task still gets to run. The few awaits a handler makes that are not waits for
+  the backend (handing a record to the store) are not covered.
 - An upstream's error answer (any non-2xx) is stored as it came and is not scanned. One that echoes the
   request puts back in the store what redaction took out of the request's own copy: FastAPI's validation
   items, which Higgsfield's 422 is a list of by its reference, carry the offending `input`. It takes a

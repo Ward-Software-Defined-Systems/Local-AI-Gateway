@@ -307,6 +307,7 @@ Request metadata and findings are kept indefinitely; bodies expire after `retent
 - LM Studio 0.4.25 refuses an oversized prompt without saying how long it was, so a rejected row shows the loaded context length (taken from the model list) and no input count. The refusal is HTTP 400 on the chat and completion routes, 500 on `/v1/messages` and `/v1/responses`, and an error event inside a 200 stream when streaming; all are recorded as `rejected`.
 - An error inside a 2xx stream is recorded as `failed` with the 200 status the client already received.
 - Open streams that outlive the five-second shutdown grace are cut without a record.
+- A request whose client hangs up before the backend has answered is recorded as `client_aborted` with no status, and the call to the backend is dropped. What the backend did with it is not known: a Higgsfield generation abandoned at that moment may have been accepted and charged, and its row shows neither a job nor a cost.
 - Reply text is scanned once at the end of the response, not incrementally.
 - Changing a backend's `capture_bodies`, `record_passthrough`, `rewrite_include_usage`, `rewrite_job_urls` or `estimate_cost` needs a restart.
 - There is no OpenAI capture: the OpenAI shapes are tested on the LM Studio, Ollama, Anthropic and Gemini captures. There is no Higgsfield capture yet either: its shapes are tested on the answers its reference documents.
