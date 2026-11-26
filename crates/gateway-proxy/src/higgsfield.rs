@@ -41,7 +41,9 @@ use futures_util::{Stream, StreamExt, stream};
 use gateway_core::events::{GatewayEvent, RecordChange, publish};
 use gateway_core::store::JobUpdate;
 use gateway_core::types::{Backend, Direction, FailureSource, Outcome, RequestKind};
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
+use serde_json::value::RawValue;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -600,44 +602,76 @@ fn is_encoded(response_headers: &HeaderMap) -> bool {
 /// body is not a JSON object, names neither URL, or names them on another origin (those are left alone,
 /// and the client reaches them directly).
 ///
-/// The new value replaces the old one where it stands in the text, so every other byte of the answer is
-/// the upstream's. Only when the old value is not there verbatim (a server that escapes `/`) is the object
-/// written out again.
+/// What changes is the value of those two members of the top-level object, where each stands in the text,
+/// and nothing else: every other byte of the answer is the upstream's, the same URL elsewhere in it
+/// included. The place of a value is the parser's own word for it (`Members`), not a search for its text,
+/// so a value written with escapes (`https:\/\/…`) is found as surely as a plain one.
 pub fn rewrite_job_urls(body: &[u8], upstream: &str, client_base: &str) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(body).ok()?;
-    let value: Value = serde_json::from_str(text).ok()?;
-    let object = value.as_object()?;
-    let moved: Vec<(&str, &str, String)> = ["status_url", "cancel_url"]
-        .into_iter()
-        .filter_map(|field| {
-            let named = object.get(field)?.as_str()?;
-            Some((field, named, moved_url(named, upstream, client_base)?))
-        })
-        .collect();
-    if moved.is_empty() {
+    let Members(members) = serde_json::from_str(text).ok()?;
+    let mut moves: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for (name, value) in members {
+        if name != "status_url" && name != "cancel_url" {
+            continue;
+        }
+        let Ok(named) = serde_json::from_str::<String>(value.get()) else {
+            continue;
+        };
+        let Some(moved) = moved_url(&named, upstream, client_base) else {
+            continue;
+        };
+        moves.push((
+            place_in(text, value.get())?,
+            serde_json::to_string(&moved).ok()?,
+        ));
+    }
+    if moves.is_empty() {
         return None;
     }
-    let mut rewritten = text.to_string();
-    let mut verbatim = true;
-    for (_, old, new) in &moved {
-        let (Ok(old), Ok(new)) = (serde_json::to_string(old), serde_json::to_string(new)) else {
-            return None;
-        };
-        if rewritten.contains(&old) {
-            rewritten = rewritten.replace(&old, &new);
-        } else {
-            verbatim = false;
-            break;
+    // The members came in the order of the text, so the places do too.
+    let mut rewritten = String::with_capacity(text.len() + 64 * moves.len());
+    let mut copied = 0;
+    for (place, moved) in moves {
+        rewritten.push_str(text.get(copied..place.start)?);
+        rewritten.push_str(&moved);
+        copied = place.end;
+    }
+    rewritten.push_str(text.get(copied..)?);
+    Some(rewritten.into_bytes())
+}
+
+/// The members of a JSON object in the order they are written, each value as the piece of the input it
+/// is: borrowed from the text, not read into anything. A name written twice is two members.
+struct Members<'a>(Vec<(String, &'a RawValue)>);
+
+impl<'de> Deserialize<'de> for Members<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct InOrder;
+        impl<'de> Visitor<'de> for InOrder {
+            type Value = Members<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut members = Vec::new();
+                while let Some(member) = map.next_entry::<String, &'de RawValue>()? {
+                    members.push(member);
+                }
+                Ok(Members(members))
+            }
         }
+        deserializer.deserialize_map(InOrder)
     }
-    if verbatim {
-        return Some(rewritten.into_bytes());
-    }
-    let mut object = object.clone();
-    for (field, _, new) in moved {
-        object.insert(field.to_string(), Value::String(new));
-    }
-    serde_json::to_vec(&Value::Object(object)).ok()
+}
+
+/// Where `piece` stands in `text`, when it is a piece of it: the parser lends a value as a slice of its
+/// input, and the slice's address says where. A slice that is not of `text` has no place.
+fn place_in(text: &str, piece: &str) -> Option<std::ops::Range<usize>> {
+    let start = (piece.as_ptr() as usize).checked_sub(text.as_ptr() as usize)?;
+    let end = start.checked_add(piece.len())?;
+    (text.get(start..end) == Some(piece)).then_some(start..end)
 }
 
 /// `named` under `client_base` when it is a URL under `upstream` (the origin compared without regard to
@@ -1087,19 +1121,75 @@ mod tests {
         assert_eq!(rewrite_job_urls(&[0xff, 0xfe], API, GATEWAY), None);
     }
 
-    /// A server that escapes `/` in its strings: the value is not in the text verbatim, so the object is
-    /// written out again with the two fields replaced. The answer says the same thing.
+    /// A server that escapes `/` in its strings: the value is found where the parser found it, and the
+    /// rest of the answer stands as it was written.
     #[test]
-    fn an_escaped_url_is_moved_by_writing_the_object_again() {
-        let escaped = r#"{"status":"queued","status_url":"https:\/\/api.higgsfield.ai\/requests\/r1\/status","request_id":"r1"}"#;
-        let moved: Value = serde_json::from_str(&rewritten(escaped).unwrap()).unwrap();
+    fn an_escaped_url_is_moved_where_it_stands() {
+        let escaped = r#"{"status":"queued","status_url":"https:\/\/api.higgsfield.ai\/requests\/r1\/status","request_id":"r1","note":"a\/b"}"#;
         assert_eq!(
-            moved,
-            serde_json::json!({
-                "status": "queued",
-                "status_url": "https://gateway.lan:4000/higgsfield/requests/r1/status",
-                "request_id": "r1",
-            })
+            rewritten(escaped).unwrap(),
+            r#"{"status":"queued","status_url":"https://gateway.lan:4000/higgsfield/requests/r1/status","request_id":"r1","note":"a\/b"}"#
         );
+        // The same URL stands verbatim elsewhere and escaped in the field: the field is the one moved.
+        let both = r#"{"seen":["https://api.higgsfield.ai/requests/r1/status"],"status_url":"https:\/\/api.higgsfield.ai\/requests\/r1\/status"}"#;
+        assert_eq!(
+            rewritten(both).unwrap(),
+            r#"{"seen":["https://api.higgsfield.ai/requests/r1/status"],"status_url":"https://gateway.lan:4000/higgsfield/requests/r1/status"}"#
+        );
+    }
+
+    /// Only the two members of the top-level object move. The same URL as another member's value, in an
+    /// array, deeper in the object or as a name is part of what Higgsfield said, and stays.
+    #[test]
+    fn the_same_url_elsewhere_in_the_answer_is_not_moved() {
+        let url = "https://api.higgsfield.ai/requests/r1/status";
+        let answer = format!(
+            r#"{{"status_url":"{url}","links":["{url}"],"self":"{url}","job":{{"status_url":"{url}"}},"{url}":true}}"#
+        );
+        let moved = "https://gateway.lan:4000/higgsfield/requests/r1/status";
+        assert_eq!(
+            rewritten(&answer).unwrap(),
+            format!(
+                r#"{{"status_url":"{moved}","links":["{url}"],"self":"{url}","job":{{"status_url":"{url}"}},"{url}":true}}"#
+            )
+        );
+    }
+
+    /// Two members that name one URL are two values, each moved where it stands; the bytes between them
+    /// are not written again (a number keeps its digits, the members their order and spacing).
+    #[test]
+    fn two_members_with_one_url_are_each_moved_and_the_rest_stands() {
+        let url = "https://api.higgsfield.ai/requests/r1";
+        let answer = format!(
+            r#"{{ "z": 2.50,"cancel_url":"{url}",  "big": 123456789012345678901234567890, "status_url" : "{url}", "a": [1, 2 ] }}"#
+        );
+        let moved = "https://gateway.lan:4000/higgsfield/requests/r1";
+        assert_eq!(
+            rewritten(&answer).unwrap(),
+            format!(
+                r#"{{ "z": 2.50,"cancel_url":"{moved}",  "big": 123456789012345678901234567890, "status_url" : "{moved}", "a": [1, 2 ] }}"#
+            )
+        );
+        // A name written twice is two members, and both are moved.
+        let twice = format!(r#"{{"status_url":"{url}","status_url":"{url}"}}"#);
+        assert_eq!(
+            rewritten(&twice).unwrap(),
+            format!(r#"{{"status_url":"{moved}","status_url":"{moved}"}}"#)
+        );
+        // A name spelled with an escape is the same name.
+        let spelled = format!(r#"{{"status_url":"{url}"}}"#);
+        assert_eq!(
+            rewritten(&spelled).unwrap(),
+            format!(r#"{{"status_url":"{moved}"}}"#)
+        );
+    }
+
+    #[test]
+    fn a_piece_of_a_text_has_its_place_and_another_string_has_none() {
+        let text = String::from(r#"{"a":"bc"}"#);
+        assert_eq!(place_in(&text, &text[5..9]), Some(5..9));
+        assert_eq!(place_in(&text, &text[..0]), Some(0..0));
+        let elsewhere = String::from(r#""bc""#);
+        assert_eq!(place_in(&text, &elsewhere), None);
     }
 }
