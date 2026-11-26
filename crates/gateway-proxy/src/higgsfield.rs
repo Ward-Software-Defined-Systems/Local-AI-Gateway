@@ -7,15 +7,22 @@
 //! - an error is `{"detail": …}`, where the detail is a string, a list of validation items or an object
 //!   with a `code` and a `message`.
 //!
-//! The pipeline asks this module what a path is and what an answer says; everything else about a
-//! Higgsfield request (the scan, the capture, the forwarding with the client's own key) is the pipeline's
-//! ordinary work.
+//! The pipeline asks this module what a path is and what an answer says; the scan, the capture and the
+//! forwarding of a Higgsfield request with the client's own key are the pipeline's ordinary work. Three
+//! things here are unlike the rest of the gateway, each because the result of a request is not in its
+//! answer:
 //!
-//! One thing here is unlike the rest of the gateway: an answer is changed on its way to the client. The
-//! receipt names its `status_url` and `cancel_url` on the API's own origin, and a client that follows them
-//! (the official SDKs do) would ask Higgsfield directly from then on, so the gateway would never see the
-//! result. `rewrite_job_urls` moves the two URLs to the address the client used. It is a switch of the
-//! backend (`rewrite_job_urls`), and nothing else in an answer is touched.
+//! - A later request changes an earlier record. A status read or a cancel says how the job a submission
+//!   was given is going, and the submission's row follows it to its end (`job_exchange`, through the
+//!   store's `update_job`). Nothing is kept in memory between the two: the row is found by its job id.
+//! - An answer is changed on its way to the client. The receipt names its `status_url` and `cancel_url` on
+//!   the API's own origin, and a client that follows them (the Python SDK does) would ask Higgsfield
+//!   directly from then on, so the gateway would never see the result. `rewrite_job_urls` moves those two
+//!   URLs to the address the client used and touches nothing else.
+//! - The gateway makes a request no client made. No answer carries a cost and there is no price list, so
+//!   what an accepted generation costs is asked of the API's own estimate endpoint (`CostProbe`).
+//!
+//! The last two are switches of the backend (`rewrite_job_urls`, `estimate_cost`).
 
 use std::pin::Pin;
 use std::time::Duration;
