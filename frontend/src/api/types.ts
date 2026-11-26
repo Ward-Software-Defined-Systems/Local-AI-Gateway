@@ -532,6 +532,8 @@ export interface RetentionReport {
   passthrough_records_deleted: number
   hardware_samples_deleted: number
   alerts_deleted: number
+  /** Rows whose job was not seen to finish within a day and are no longer shown as pending. */
+  pending_jobs_released: number
 }
 
 export const SEVERITIES: Severity[] = ['low', 'medium', 'high', 'critical']

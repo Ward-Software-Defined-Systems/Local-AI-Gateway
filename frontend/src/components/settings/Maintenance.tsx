@@ -43,7 +43,7 @@ export default function Maintenance() {
       {r && (
         <p className="font-mono text-zinc-400">
           retention: {r.bodies_deleted} bodies, {r.passthrough_records_deleted} passthrough records, {r.hardware_samples_deleted} hardware samples,{' '}
-          {r.alerts_deleted} acknowledged alerts removed
+          {r.alerts_deleted} acknowledged alerts removed; {r.pending_jobs_released} job(s) no longer awaited
         </p>
       )}
       {reset.isSuccess && <p className="text-zinc-400">Session metrics reset.</p>}
@@ -54,7 +54,8 @@ export default function Maintenance() {
       <p className="text-zinc-500">
         Retention also runs every ten minutes: bodies past <code>capture.retention_days</code>, passthrough records past{' '}
         <code>capture.passthrough_retention_hours</code>, raw hardware samples past <code>capture.hardware_raw_retention_hours</code>, acknowledged
-        alerts past 90 days. Request metadata and findings are kept.
+        alerts past 90 days. Request metadata and findings are kept. A Higgsfield job that was not seen to finish within a day stops showing as pending
+        and keeps the last status seen.
       </p>
     </div>
   )
