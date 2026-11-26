@@ -350,6 +350,8 @@ export type ServerMessage =
   | { type: 'request_first_byte'; id: string; ttft_ms: number }
   | { type: 'request_progress'; id: string; gen_tokens_estimate: number; response_bytes: number }
   | { type: 'request_completed'; record: RequestRecord }
+  /** A row already written changed: its job moved on or ended, or its cost became known. Not a new request. */
+  | { type: 'request_updated'; record: RequestRecord; change: 'job_status' | 'job_finished' | 'cost' }
   | { type: 'finding'; finding: Finding }
   | { type: 'alert'; alert: Alert }
   | { type: 'backend_snapshot'; snapshot: BackendSnapshot }

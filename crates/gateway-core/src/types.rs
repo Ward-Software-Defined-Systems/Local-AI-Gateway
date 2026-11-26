@@ -616,6 +616,11 @@ impl FromStr for Direction {
 /// One proxied request, written once when it completes. Metadata lives here; bodies are separate rows
 /// with their own retention. Token counts and timings are `None` when the format did not provide them,
 /// and flagged `estimated` when they were inferred (chunk counts, the gateway's wall clock).
+///
+/// The one record that changes after it is written is that of a request which submitted a job
+/// (`job_pending`): its result arrives on a later request, and the row then takes the job's status as
+/// its stop reason, the job's end as its own (`ended_at`, `total_ms`), the provider's reason if it failed,
+/// and a cost of zero if it is not charged (`store::JobUpdate`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RequestRecord {
     pub id: Uuid,

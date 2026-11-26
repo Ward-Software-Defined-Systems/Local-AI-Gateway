@@ -88,6 +88,9 @@ pub struct RequestMeta {
     /// (`https://gateway.lan:4000/higgsfield`); `None` when the request named no usable host. It is what
     /// a URL in an answer is moved to when the gateway keeps a client's follow-up calls on itself.
     pub client_base: Option<String>,
+    /// The job this request asks about, when its path names one (a Higgsfield status read or cancel);
+    /// the record carries it.
+    pub job_id: Option<String>,
 }
 
 impl RequestMeta {
@@ -165,6 +168,7 @@ impl RequestMeta {
             is_cloud: decided && backend.is_cloud_provider(),
             streamed: false,
             client_base,
+            job_id: None,
         }
     }
 
@@ -191,7 +195,7 @@ impl RequestMeta {
         format!("{}{}", self.upstream, self.path_and_query())
     }
 
-    fn inflight(&self, kind: RequestKind) -> InflightRequest {
+    pub(crate) fn inflight(&self, kind: RequestKind) -> InflightRequest {
         InflightRequest {
             id: self.id,
             backend: self.backend,
@@ -274,6 +278,15 @@ pub async fn handle(
         // Any body bound for a cloud provider leaves the machine, whatever the path: scan and keep it.
         if !meta.api_format.is_inference() && has_body {
             meta.api_format = ApiFormat::CloudPassthrough;
+        }
+        // A read of a Higgsfield request's status, or its cancel: the answer says how a job that an
+        // earlier request submitted is going, so it is read. Only without a body; one that carries a
+        // body is scanned like any other bound for a provider, and tells the job's row nothing.
+        if meta.backend == Backend::Higgsfield
+            && !has_body
+            && let Some(call) = higgsfield::job_call(req.method(), &meta.forward_path)
+        {
+            return higgsfield::job_exchange(st, meta, req, call).await;
         }
     }
     // An undecided request with a body is read first: the model decides where it goes.
@@ -421,11 +434,29 @@ async fn passthrough_send(
     };
     let status = upstream.status();
     let resp_headers = upstream.headers().clone();
+    relay_recorded(
+        &st,
+        &meta,
+        status,
+        &resp_headers,
+        Box::pin(upstream.bytes_stream()),
+    )
+}
+
+/// Relays an upstream body unread and records the exchange as metadata when the body ends: the bytes
+/// that went by, and whether the upstream finished it or the client left first.
+pub(crate) fn relay_recorded(
+    st: &ProxyState,
+    meta: &RequestMeta,
+    status: StatusCode,
+    resp_headers: &HeaderMap,
+    body: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
+) -> Response {
     let record = meta.flags.record_passthrough;
     let st2 = st.clone();
     let meta2 = meta.clone();
     let tracked = Tracked::new(
-        Box::pin(upstream.bytes_stream()),
+        body,
         Box::new(move |bytes, complete| {
             tokio::spawn(async move {
                 if !record {
@@ -455,7 +486,7 @@ async fn passthrough_send(
             });
         }),
     );
-    build_response(&meta, status, &resp_headers, Body::from_stream(tracked))
+    build_response(meta, status, resp_headers, Body::from_stream(tracked))
 }
 
 /// A byte-counting wrapper that reports how a response body ended: `complete` when upstream finished,
@@ -873,7 +904,12 @@ where
             .await;
             debug!(request = %finisher.meta.id, drained = drained.is_ok() && !finisher.parser.awaiting_trailer(), "client left before the usage frame; drained upstream");
         }
+        // `client_tx` lives until this block ends, so the client's body does not end before the record
+        // is handed to the store. A request that follows this answer (a status read about the job a
+        // Higgsfield submission was given) therefore finds the row its update is meant for: the store
+        // applies its commands in the order they were sent.
         finisher.finish(end, first_byte).await;
+        drop(client_tx);
     });
     Body::from_stream(
         tokio_stream::wrappers::ReceiverStream::new(client_rx).map(Ok::<Bytes, Infallible>),
@@ -1115,12 +1151,12 @@ fn base_record(st: &ProxyState, meta: &RequestMeta, kind: RequestKind) -> Reques
         hypothetical_cost: Default::default(),
         actual_cost_usd: None,
         routed_by: Some(meta.routed_by.as_str().to_string()),
-        job_id: None,
+        job_id: meta.job_id.clone(),
         job_pending: false,
     }
 }
 
-fn stored_body(
+pub(crate) fn stored_body(
     st: &ProxyState,
     meta: &RequestMeta,
     direction: Direction,

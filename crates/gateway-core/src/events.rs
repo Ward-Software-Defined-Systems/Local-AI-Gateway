@@ -40,6 +40,13 @@ pub enum GatewayEvent {
     RequestCompleted {
         record: Box<RequestRecord>,
     },
+    /// A row that was already written changed: the request submitted a job (a Higgsfield generation),
+    /// and a later request said how the job is going or how it ended, or its cost became known. The
+    /// record is the row as it now reads; it replaces the one of the same id and is not a new request.
+    RequestUpdated {
+        record: Box<RequestRecord>,
+        change: RecordChange,
+    },
     Finding {
         finding: Finding,
     },
@@ -63,6 +70,18 @@ pub enum GatewayEvent {
     },
     /// The gateway is shutting down; browsers should stop reconnecting for a moment.
     Shutdown,
+}
+
+/// What changed on a row that `RequestUpdated` carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordChange {
+    /// The job's status moved on and the job is still running.
+    JobStatus,
+    /// The job ended: the row has its final status and the generation's own time.
+    JobFinished,
+    /// The request's cost became known.
+    Cost,
 }
 
 pub type EventSender = broadcast::Sender<Arc<GatewayEvent>>;
@@ -102,6 +121,16 @@ mod tests {
             json.starts_with(r#"{"type":"request_first_byte","id":"00000000-"#),
             "{json}"
         );
+        for (change, word) in [
+            (RecordChange::JobStatus, "job_status"),
+            (RecordChange::JobFinished, "job_finished"),
+            (RecordChange::Cost, "cost"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&change).unwrap(),
+                format!("\"{word}\"")
+            );
+        }
     }
 
     #[test]

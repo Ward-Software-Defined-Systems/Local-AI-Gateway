@@ -534,7 +534,8 @@ async fn retention_loop(writer: StoreHandle, hot: Arc<Hot>, mut shutdown: watch:
                 let total = report.bodies_deleted
                     + report.passthrough_records_deleted
                     + report.hardware_samples_deleted
-                    + report.alerts_deleted;
+                    + report.alerts_deleted
+                    + report.pending_jobs_released;
                 if total > 0 {
                     info!(?report, "retention ran");
                 }

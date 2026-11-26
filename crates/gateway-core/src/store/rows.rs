@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, Row, params};
 use uuid::Uuid;
 
+use super::writer::JobUpdate;
 use crate::types::{
     Alert, Backend, Body, Direction, FailureSource, Finding, HardwareSample, ModelInfo, Outcome,
     RequestKind, RequestRecord, Severity,
@@ -264,6 +265,80 @@ pub fn map_record(row: &Row<'_>, with_heavy: bool) -> rusqlite::Result<RequestRe
         job_id: row.get(41)?,
         job_pending: row.get(42)?,
     })
+}
+
+/// Applies what a later request said about a job to the row(s) of the request that submitted it, and
+/// returns each row it changed. Only a pending row is touched, so a job's end is applied once: a second
+/// read of a finished job changes nothing, and neither does a status the row already shows.
+///
+/// A status that does not end the job replaces the stop reason and nothing else. One that ends it also
+/// takes the job's end as the row's (`ended_at`, `total_ms` from the submission to the moment the end was
+/// seen), keeps the provider's reason for a failure, sets the cost to zero when the job is not charged,
+/// and puts the final answer in place of the stored receipt. The hourly rollup is not revisited: it
+/// counted the submission when it was written.
+pub fn update_job(conn: &Connection, update: &JobUpdate) -> Result<Vec<RequestRecord>> {
+    let changed: Vec<RequestRecord> = if update.terminal {
+        let mut stmt = conn.prepare_cached(&format!(
+            "UPDATE request_records
+                SET stop_reason = ?3, job_pending = 0,
+                    ended_at = MAX(?4, started_at),
+                    total_ms = CAST(MAX(?4 - started_at, 0) AS REAL),
+                    timings_estimated = 1,
+                    error_summary = COALESCE(?5, error_summary),
+                    actual_cost_usd = CASE WHEN ?6 THEN actual_cost_usd ELSE 0.0 END
+              WHERE backend = ?1 AND job_id = ?2 AND job_pending = 1
+          RETURNING {RECORD_COLUMNS}"
+        ))?;
+        stmt.query_map(
+            params![
+                update.backend.as_str(),
+                update.job_id,
+                update.status,
+                ms(update.seen_at),
+                update.error,
+                update.charged,
+            ],
+            |row| map_record(row, true),
+        )?
+        .collect::<rusqlite::Result<_>>()
+        .context("finish job")?
+    } else {
+        let mut stmt = conn.prepare_cached(&format!(
+            "UPDATE request_records SET stop_reason = ?3
+              WHERE backend = ?1 AND job_id = ?2 AND job_pending = 1 AND stop_reason IS NOT ?3
+          RETURNING {RECORD_COLUMNS}"
+        ))?;
+        stmt.query_map(
+            params![update.backend.as_str(), update.job_id, update.status],
+            |row| map_record(row, true),
+        )?
+        .collect::<rusqlite::Result<_>>()
+        .context("update job status")?
+    };
+    if update.terminal
+        && let Some(body) = &update.body
+    {
+        for record in &changed {
+            // An explicit delete, then an insert: `bodies_fts` follows inserts and deletes only, so
+            // `insert_body`'s own upsert would leave the old text in the index. And only where a body
+            // stood: one that was never captured, or that the operator deleted, is not brought back.
+            let removed = conn
+                .prepare_cached(
+                    "DELETE FROM bodies WHERE request_id = ?1 AND direction = 'response'",
+                )?
+                .execute(params![record.id.to_string()])
+                .context("replace job answer")?;
+            if removed > 0 {
+                let answer = Body {
+                    request_id: record.id,
+                    direction: Direction::Response,
+                    ..body.clone()
+                };
+                insert_body(conn, &answer, update.seen_at)?;
+            }
+        }
+    }
+    Ok(changed)
 }
 
 /// Keeps the hourly rollup for the record's bucket current.

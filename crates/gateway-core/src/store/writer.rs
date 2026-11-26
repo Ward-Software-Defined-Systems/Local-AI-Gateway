@@ -15,16 +15,46 @@ use uuid::Uuid;
 
 use super::retention::{self, RetentionPolicy, RetentionReport};
 use super::rows;
-use crate::types::{Alert, Body, Finding, HardwareSample, ModelInfo, RequestRecord};
+use crate::types::{Alert, Backend, Body, Finding, HardwareSample, ModelInfo, RequestRecord};
 
 pub const CHANNEL_CAPACITY: usize = 1024;
 const BATCH_MAX: usize = 64;
+
+/// What a later request said about a job, for the row of the request that submitted it. A request to an
+/// asynchronous API is answered with a receipt and its result arrives on another request (a read of the
+/// job's status, or its cancel), so that row is the one place a record is changed after it was written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobUpdate {
+    pub backend: Backend,
+    pub job_id: String,
+    /// The job's status in the provider's own word; it becomes the row's stop reason.
+    pub status: String,
+    /// The status ends the job: the row stops being pending and takes the job's end as its own
+    /// (`ended_at`, `total_ms`).
+    pub terminal: bool,
+    /// The provider charges for the job as it ended. One that is not charged (it failed, was refused or
+    /// was canceled) costs nothing, whatever was estimated for it.
+    pub charged: bool,
+    /// The provider's reason for a job that failed, cut to a line.
+    pub error: Option<String>,
+    pub seen_at: DateTime<Utc>,
+    /// The final answer, to stand as the row's response body in place of the receipt. Its `request_id`
+    /// is set to the row's. It replaces a stored body and never adds one, so bodies that were not
+    /// captured, or that the operator deleted, stay absent.
+    pub body: Option<Body>,
+}
 
 pub enum StoreCommand {
     PersistRequest {
         record: Box<RequestRecord>,
         bodies: Vec<Body>,
         findings: Vec<Finding>,
+    },
+    /// Applies a job's status to the pending row(s) that submitted it; the reply is each row it changed,
+    /// as it now reads.
+    UpdateJob {
+        update: Box<JobUpdate>,
+        reply: oneshot::Sender<Result<Vec<RequestRecord>>>,
     },
     PersistAlert {
         alert: Alert,
@@ -108,6 +138,17 @@ impl StoreHandle {
             record: Box::new(record),
             bodies,
             findings,
+        })
+        .await
+    }
+
+    /// Applies what a later request said about a job. The reply comes after the commit and holds every
+    /// row the update changed; a status the row already shows, or a job no pending row submitted, changes
+    /// none.
+    pub async fn update_job(&self, update: JobUpdate) -> Result<Vec<RequestRecord>> {
+        self.ask(|reply| StoreCommand::UpdateJob {
+            update: Box::new(update),
+            reply,
         })
         .await
     }
@@ -235,6 +276,15 @@ fn apply_command(tx: &Connection, cmd: StoreCommand, replies: &mut Vec<Reply>) {
                 warn!(request = %record.id, error = %format!("{err:#}"), "failed to persist request");
             }
         }
+        StoreCommand::UpdateJob { update, reply } => {
+            let result = in_savepoint(tx, |tx| rows::update_job(tx, &update));
+            if let Err(err) = &result {
+                warn!(job = %update.job_id, error = %format!("{err:#}"), "failed to update a job's record");
+            }
+            replies.push(Box::new(move |commit| {
+                let _ = reply.send(after_commit(commit, result));
+            }));
+        }
         StoreCommand::PersistAlert { alert, reply } => {
             let result = rows::insert_alert(tx, &alert);
             replies.push(Box::new(move |commit| {
@@ -318,6 +368,27 @@ fn apply_command(tx: &Connection, cmd: StoreCommand, replies: &mut Vec<Reply>) {
         }
         StoreCommand::RunRetention { .. } | StoreCommand::Checkpoint { .. } => {
             debug!("standalone command reached the batch path; ignored");
+        }
+    }
+}
+
+/// Runs a command of several statements so that it applies whole or not at all. A batch is one
+/// transaction and a failing command does not abort it, so without this a command that failed part way
+/// would leave its first statements behind.
+fn in_savepoint<T>(tx: &Connection, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    tx.execute_batch("SAVEPOINT command")
+        .context("open savepoint")?;
+    match work(tx) {
+        Ok(value) => {
+            tx.execute_batch("RELEASE command")
+                .context("release savepoint")?;
+            Ok(value)
+        }
+        Err(err) => {
+            if let Err(undo) = tx.execute_batch("ROLLBACK TO command; RELEASE command") {
+                warn!(error = %undo, "could not roll a failed store command back");
+            }
+            Err(err)
         }
     }
 }

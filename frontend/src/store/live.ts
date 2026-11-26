@@ -95,6 +95,13 @@ export const useLive = create<LiveState>()((set) => ({
             lastModel: model ? { ...s.lastModel, [record.backend]: model } : s.lastModel,
           }
         }
+        case 'request_updated': {
+          // The row keeps its place: it is the same request, and a row that is not in the feed (it scrolled
+          // out, or arrived while paused) is not brought in by a change to it.
+          const record = message.record
+          if (!s.feed.some((r) => r.id === record.id)) return {}
+          return { feed: s.feed.map((r) => (r.id === record.id ? record : r)) }
+        }
         case 'backend_snapshot':
           return { backends: { ...s.backends, [message.snapshot.backend]: message.snapshot } }
         case 'hardware':

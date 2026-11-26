@@ -19,14 +19,26 @@
 
 use std::pin::Pin;
 
-use axum::http::{HeaderMap, header};
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{HeaderMap, HeaderValue, Method, header};
+use axum::response::Response;
 use bytes::{Bytes, BytesMut};
+use chrono::Utc;
 use futures_util::{Stream, StreamExt, stream};
-use gateway_core::types::Backend;
+use gateway_core::events::{GatewayEvent, RecordChange, publish};
+use gateway_core::store::JobUpdate;
+use gateway_core::types::{Backend, Direction, FailureSource, Outcome, RequestKind};
 use serde_json::Value;
+use tracing::warn;
 
-use crate::http::MAX_MODEL_NAME;
-use crate::pipeline::RequestMeta;
+use crate::error::ProxyError;
+use crate::http::{self, MAX_MODEL_NAME};
+use crate::listener::ProxyState;
+use crate::pipeline::{
+    RequestMeta, build_response, finish_simple, gateway_error_response, relay_recorded, stored_body,
+};
+use crate::rejection;
 
 /// An answer of the API is a few hundred bytes. One longer than this is not read: it goes to the client
 /// as it came.
@@ -87,6 +99,8 @@ pub struct JobAnswer {
     pub status: Option<String>,
     /// The request's id, which its status and cancel paths carry.
     pub request_id: Option<String>,
+    /// The API's reason for a request that failed, cut to a line.
+    pub error: Option<String>,
 }
 
 impl JobAnswer {
@@ -103,6 +117,11 @@ impl JobAnswer {
                 .get("request_id")
                 .and_then(Value::as_str)
                 .and_then(job_id),
+            error: object
+                .get("error")
+                .and_then(Value::as_str)
+                .and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
+                .map(|line| rejection::truncate(line, rejection::ERROR_MESSAGE_MAX).to_string()),
         })
     }
 
@@ -117,15 +136,259 @@ pub fn job_id(id: &str) -> Option<String> {
     word(id, JOB_ID_MAX)
 }
 
+/// A call about one request of the API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobCall {
+    /// `GET /requests/{id}/status`: how the request is going, and its result once it has one.
+    Status(String),
+    /// `POST /requests/{id}/cancel`: answered 202 when the request is canceled, 400 once it has started.
+    Cancel(String),
+}
+
+impl JobCall {
+    pub fn job_id(&self) -> &str {
+        match self {
+            JobCall::Status(id) | JobCall::Cancel(id) => id,
+        }
+    }
+}
+
+/// The call a method and a path make, when it is one about a request.
+pub fn job_call(method: &Method, path: &str) -> Option<JobCall> {
+    let mut segments = path.trim_matches('/').split('/');
+    if segments.next()? != "requests" {
+        return None;
+    }
+    let id = job_id(segments.next()?)?;
+    let what = segments.next()?;
+    if segments.next().is_some() {
+        return None;
+    }
+    match what {
+        "status" if method == Method::GET => Some(JobCall::Status(id)),
+        "cancel" if method == Method::POST => Some(JobCall::Cancel(id)),
+        _ => None,
+    }
+}
+
+/// A status read or a cancel: forwarded with the client's own headers, answered with Higgsfield's answer
+/// (its job URLs moved, as on the receipt), and recorded as the passthrough row such calls always were.
+/// What is new is that the answer is read: it says how a job that an earlier request submitted is going,
+/// and the row of that request follows it (`JobUpdate`).
+///
+/// Nothing is kept between a submission and its status reads but the row itself. A status about a job
+/// this gateway did not see submitted, or one that has ended already, changes no row.
+pub async fn job_exchange(
+    st: ProxyState,
+    mut meta: RequestMeta,
+    req: Request,
+    call: JobCall,
+) -> Response {
+    meta.job_id = Some(call.job_id().to_string());
+    let (parts, _body) = req.into_parts();
+    st.ctx.inflight_insert(meta.inflight(RequestKind::Http));
+    publish(
+        &st.ctx.events,
+        GatewayEvent::RequestStarted {
+            request: meta.inflight(RequestKind::Http),
+        },
+    );
+    let url = meta.upstream_url();
+    let mut headers = http::forwardable(&parts.headers, true);
+    // The answer is read, and the gateway decompresses nothing.
+    headers.remove(header::ACCEPT_ENCODING);
+    if let Ok(id) = HeaderValue::from_str(&meta.id.to_string()) {
+        headers.insert("x-request-id", id);
+    }
+    let upstream = match st
+        .ctx
+        .client_for(meta.backend)
+        .request(parts.method.clone(), &url)
+        .headers(headers)
+        .send()
+        .await
+    {
+        Ok(upstream) => upstream,
+        Err(err) => {
+            warn!(request = %meta.id, url = %http::redact_url(&url), error = %err.without_url(), "upstream request failed");
+            let err = ProxyError::UpstreamUnreachable;
+            let response = gateway_error_response(&meta, &err);
+            let outcome = Outcome::Failed {
+                status: 502,
+                source: FailureSource::Gateway,
+            };
+            record_exchange(&st, meta, 502, outcome, Some(err.to_string()), 0);
+            return response;
+        }
+    };
+    let status = upstream.status();
+    let resp_headers = upstream.headers().clone();
+    if is_encoded(&resp_headers) {
+        let unread = Box::pin(upstream.bytes_stream());
+        return relay_recorded(&st, &meta, status, &resp_headers, unread);
+    }
+    let whole = match read_answer(upstream).await {
+        Ok(whole) => whole,
+        Err(as_sent) => return relay_recorded(&st, &meta, status, &resp_headers, as_sent),
+    };
+    let body = rewrite_target(&meta, &resp_headers)
+        .and_then(|client_base| rewrite_job_urls(&whole, &meta.upstream, client_base))
+        .map(Bytes::from)
+        .unwrap_or(whole);
+    if status.is_success()
+        && let Some(update) = job_update(&st, &meta, &call, &resp_headers, &body)
+    {
+        follow(&st, update);
+    }
+    let (outcome, summary) = if status.is_client_error() || status.is_server_error() {
+        let outcome = Outcome::Failed {
+            status: status.as_u16(),
+            source: FailureSource::Upstream,
+        };
+        (outcome, rejection::error_summary(&body))
+    } else {
+        (Outcome::Completed, None)
+    };
+    let response = build_response(&meta, status, &resp_headers, Body::from(body.clone()));
+    record_exchange(
+        &st,
+        meta,
+        status.as_u16(),
+        outcome,
+        summary,
+        body.len() as u64,
+    );
+    response
+}
+
+/// What a 2xx answer to `call` says about its job, for the row that submitted it. A cancel that was
+/// accepted is the job's end. A status read gives the status it names; `queued` is what the receipt said
+/// already, so it is nothing new.
+fn job_update(
+    st: &ProxyState,
+    meta: &RequestMeta,
+    call: &JobCall,
+    response_headers: &HeaderMap,
+    body: &Bytes,
+) -> Option<JobUpdate> {
+    let seen_at = Utc::now();
+    match call {
+        JobCall::Cancel(id) => Some(JobUpdate {
+            backend: meta.backend,
+            job_id: id.clone(),
+            status: "canceled".to_string(),
+            terminal: true,
+            charged: false,
+            error: None,
+            seen_at,
+            body: None,
+        }),
+        JobCall::Status(id) => {
+            let answer = JobAnswer::read(body)?;
+            let status = answer.status.filter(|status| status != "queued")?;
+            let terminal = is_terminal(&status);
+            // The final answer takes the receipt's place in the inspector, as the client received it.
+            let stored = (terminal && meta.flags.capture_bodies).then(|| {
+                let content_type = response_headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                stored_body(
+                    st,
+                    meta,
+                    Direction::Response,
+                    content_type,
+                    body.len() as u64,
+                    body.to_vec(),
+                    false,
+                )
+            });
+            Some(JobUpdate {
+                backend: meta.backend,
+                job_id: id.clone(),
+                // Higgsfield charges a request that completes, and no other.
+                charged: status == "completed",
+                error: answer.error.filter(|_| status == "failed"),
+                status,
+                terminal,
+                seen_at,
+                body: stored,
+            })
+        }
+    }
+}
+
+/// Applies `update` to the row of the request that submitted the job and tells the dashboard of each row
+/// it changed. In a task of its own: the reply comes after the store's commit, and the client's answer
+/// does not wait for it.
+fn follow(st: &ProxyState, update: JobUpdate) {
+    let Some(store) = st.ctx.store.clone() else {
+        return;
+    };
+    let events = st.ctx.events.clone();
+    tokio::spawn(async move {
+        let change = if update.terminal {
+            RecordChange::JobFinished
+        } else {
+            RecordChange::JobStatus
+        };
+        match store.update_job(update).await {
+            Ok(records) => {
+                for record in records {
+                    let record = Box::new(record);
+                    publish(&events, GatewayEvent::RequestUpdated { record, change });
+                }
+            }
+            Err(err) => warn!(error = %format!("{err:#}"), "could not update a job's record"),
+        }
+    });
+}
+
+/// Records the exchange as a passthrough row (metadata only), or just lets go of it when the backend's
+/// passthrough rows are not recorded. In a task of its own, so the answer does not wait for the store.
+fn record_exchange(
+    st: &ProxyState,
+    meta: RequestMeta,
+    status: u16,
+    outcome: Outcome,
+    error_summary: Option<String>,
+    response_bytes: u64,
+) {
+    if !meta.flags.record_passthrough {
+        st.ctx.inflight_remove(meta.id);
+        return;
+    }
+    let st = st.clone();
+    tokio::spawn(async move {
+        finish_simple(
+            &st,
+            meta,
+            RequestKind::Http,
+            Some(status),
+            outcome,
+            error_summary,
+            response_bytes,
+        )
+        .await;
+    });
+}
+
 /// The address to move an answer's job URLs to, when this answer is to be rewritten: a Higgsfield target
 /// with the switch on, a client address that could be read from the request, and a body in the clear.
 pub fn rewrite_target<'a>(meta: &'a RequestMeta, response_headers: &HeaderMap) -> Option<&'a str> {
-    let encoded = response_headers
+    (meta.backend == Backend::Higgsfield
+        && meta.flags.rewrite_job_urls
+        && !is_encoded(response_headers))
+    .then_some(meta.client_base.as_deref())
+    .flatten()
+}
+
+/// The answer's body is compressed. The gateway asks a provider for none and decompresses none, so such
+/// a body goes to the client unread.
+fn is_encoded(response_headers: &HeaderMap) -> bool {
+    response_headers
         .get(header::CONTENT_ENCODING)
-        .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
-    (meta.backend == Backend::Higgsfield && meta.flags.rewrite_job_urls && !encoded)
-        .then_some(meta.client_base.as_deref())
-        .flatten()
+        .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
 }
 
 /// An answer with its `status_url` and `cancel_url` moved from the API's origin (`upstream`) to
@@ -355,6 +618,66 @@ mod tests {
         );
         assert_eq!(job_id(&"x".repeat(JOB_ID_MAX + 1)), None);
         assert_eq!(read(r#"{"request_id":7}"#).request_id, None);
+    }
+
+    #[test]
+    fn a_status_read_and_a_cancel_are_calls_about_a_request() {
+        let id = "6f1c9a52-3d1e-4c0b-9a57-2f0e8d7b4c11";
+        assert_eq!(
+            job_call(&Method::GET, &format!("/requests/{id}/status")),
+            Some(JobCall::Status(id.to_string()))
+        );
+        assert_eq!(
+            job_call(&Method::POST, &format!("/requests/{id}/cancel/")),
+            Some(JobCall::Cancel(id.to_string()))
+        );
+        assert_eq!(JobCall::Cancel("r1".into()).job_id(), "r1");
+        for (method, path) in [
+            (Method::POST, "/requests/r1/status"),
+            (Method::GET, "/requests/r1/cancel"),
+            (Method::DELETE, "/requests/r1"),
+            (Method::GET, "/requests/r1"),
+            (Method::GET, "/requests/r1/status/extra"),
+            (Method::GET, "/requests//status"),
+            (Method::GET, "/requests/a b/status"),
+            (Method::GET, "/Requests/r1/status"),
+            (Method::GET, "/v1/requests/r1/status"),
+            (Method::GET, "/z-image/turbo"),
+            (Method::GET, "/"),
+        ] {
+            assert_eq!(job_call(&method, path), None, "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn a_failed_requests_reason_is_kept_as_one_line() {
+        let read = |body: &str| JobAnswer::read(body.as_bytes()).unwrap();
+        assert_eq!(
+            read(r#"{"status":"failed","request_id":"r1","error":"Generation failed"}"#)
+                .error
+                .as_deref(),
+            Some("Generation failed")
+        );
+        assert_eq!(
+            read(r#"{"status":"failed","error":"\n  first line \nsecond"}"#)
+                .error
+                .as_deref(),
+            Some("first line")
+        );
+        assert_eq!(read(r#"{"status":"nsfw","error":null}"#).error, None);
+        assert_eq!(read(r#"{"status":"failed","error":""}"#).error, None);
+        assert_eq!(
+            read(r#"{"status":"failed","error":{"code":7}}"#).error,
+            None
+        );
+        let long = format!(
+            r#"{{"status":"failed","error":"{}"}}"#,
+            "x".repeat(rejection::ERROR_MESSAGE_MAX + 50)
+        );
+        assert_eq!(
+            read(&long).error.unwrap().len(),
+            rejection::ERROR_MESSAGE_MAX
+        );
     }
 
     const API: &str = "https://api.higgsfield.ai";

@@ -1,14 +1,14 @@
 //! The metrics loop: subscribes to the event bus, feeds completed inference rows into the rolling
 //! aggregator, republishes the rolling metrics every two seconds, and logs one line per feed row (the
 //! headless mode of the TUIs) under the `feed` target, so `--headless` shows traffic on stderr and the log
-//! file keeps it.
+//! file keeps it. A row that submitted a job gets a second line when the job has ended.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{Local, Utc};
 use gateway_core::aggregate::Aggregator;
-use gateway_core::events::{EventReceiver, EventSender, GatewayEvent, publish};
+use gateway_core::events::{EventReceiver, EventSender, GatewayEvent, RecordChange, publish};
 use gateway_core::types::{Outcome, RequestRecord};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
@@ -28,16 +28,23 @@ pub async fn run(
         tokio::select! {
             _ = shutdown.changed() => break,
             event = events_in.recv() => match event {
-                Ok(event) => {
-                    if let GatewayEvent::RequestCompleted { record } = event.as_ref()
-                        && record.is_feed_row()
-                    {
+                Ok(event) => match event.as_ref() {
+                    GatewayEvent::RequestCompleted { record } if record.is_feed_row() => {
                         if let Ok(mut agg) = aggregator.lock() {
                             agg.ingest(record);
                         }
                         info!(target: "feed", "{}", feed_line(record));
                     }
-                }
+                    // A job's end changes a row that was counted when it was submitted: it gets a line
+                    // of its own, since that is when the generation is over, and no second count.
+                    GatewayEvent::RequestUpdated {
+                        record,
+                        change: RecordChange::JobFinished,
+                    } if record.is_feed_row() => {
+                        info!(target: "feed", "{}", feed_line(record));
+                    }
+                    _ => {}
+                },
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => break,
             },
@@ -60,14 +67,27 @@ pub fn feed_line(record: &RequestRecord) -> String {
         .or(record.model_requested.as_deref())
         .unwrap_or("?");
     let head = format!("{time} {} {model}", record.backend);
+    let usd = record
+        .actual_cost_usd
+        .map(|v| format!(" usd={v:.4}"))
+        .unwrap_or_default();
     match &record.outcome {
+        // A submitted job has no tokens. Its line says how the job stands: `queued, pending` when it is
+        // written, then its end with the time the generation took.
+        Outcome::Completed if record.job_id.is_some() => format!(
+            "{head} | job {}{} total={:.1}s{usd}{}",
+            record.stop_reason.as_deref().unwrap_or("submitted"),
+            if record.job_pending { ", pending" } else { "" },
+            record.total_ms / 1000.0,
+            record
+                .error_summary
+                .as_deref()
+                .map(|m| format!(": {m}"))
+                .unwrap_or_default()
+        ),
         Outcome::Completed => {
             let tok = if record.tokens_estimated { "~" } else { "" };
             let tim = if record.timings_estimated { "~" } else { "" };
-            let usd = record
-                .actual_cost_usd
-                .map(|v| format!(" usd={v:.4}"))
-                .unwrap_or_default();
             format!(
                 "{head} | prompt={tok}{} gen={tok}{} tok/s={tim}{} ttft={tim}{} total={:.1}s ({}){usd}",
                 record
@@ -196,5 +216,45 @@ mod tests {
             rule_id: "aws".into(),
         }));
         assert!(line.ends_with("| BLOCKED rule=aws"), "{line}");
+    }
+
+    /// A Higgsfield generation is written twice: when it is submitted, and when its job has ended.
+    #[test]
+    fn a_jobs_feed_lines_say_how_the_job_stands() {
+        let mut job = record(Outcome::Completed);
+        job.backend = Backend::Higgsfield;
+        job.api_format = ApiFormat::HiggsfieldGenerate;
+        job.model_requested = Some("z-image/turbo".into());
+        job.model_resolved = job.model_requested.clone();
+        job.prompt_tokens = None;
+        job.gen_tokens = None;
+        job.tokens_per_sec = None;
+        job.error_summary = None;
+        job.total_ms = 310.0;
+        job.stop_reason = Some("queued".into());
+        job.job_id = Some("6f1c9a52".into());
+        job.job_pending = true;
+        let line = feed_line(&job);
+        assert!(
+            line.ends_with("higgsfield z-image/turbo | job queued, pending total=0.3s"),
+            "{line}"
+        );
+        job.job_pending = false;
+        job.stop_reason = Some("completed".into());
+        job.total_ms = 35_120.0;
+        job.actual_cost_usd = Some(0.0125);
+        let line = feed_line(&job);
+        assert!(
+            line.ends_with("| job completed total=35.1s usd=0.0125"),
+            "{line}"
+        );
+        job.stop_reason = Some("failed".into());
+        job.actual_cost_usd = Some(0.0);
+        job.error_summary = Some("Generation failed".into());
+        let line = feed_line(&job);
+        assert!(
+            line.ends_with("| job failed total=35.1s usd=0.0000: Generation failed"),
+            "{line}"
+        );
     }
 }

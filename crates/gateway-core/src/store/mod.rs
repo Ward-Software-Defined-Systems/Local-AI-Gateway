@@ -17,7 +17,7 @@ use rusqlite::Connection;
 
 pub use read::{ReadPool, RequestFilter, RequestPage, RequestSummary, SeriesPoint, SeriesQuery};
 pub use retention::{RetentionPolicy, RetentionReport};
-pub use writer::StoreHandle;
+pub use writer::{JobUpdate, StoreHandle};
 
 /// The writer handle and the read pool for one database file.
 #[derive(Clone)]

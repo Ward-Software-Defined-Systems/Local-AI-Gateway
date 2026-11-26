@@ -5,8 +5,11 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 
 use axum::response::{IntoResponse, Response};
+use gateway_core::events::RecordChange;
+use gateway_core::store::Store;
 use serde_json::{Value, json};
 
 use super::*;
@@ -27,14 +30,16 @@ struct Call {
 }
 
 /// A stand-in for `api.higgsfield.ai`. A submission is answered `queued` with a status and a cancel URL of
-/// the mock's own origin, as Higgsfield names its own; a status read takes the next word of `statuses`
-/// (the last one repeats, `completed` when none was given); a cancel answers 202; an estimate a price.
-/// `scripted`, when set, is what the next submission is answered with instead.
+/// the mock's own origin, as Higgsfield names its own; a status read of that request takes the next word
+/// of `statuses` (the last one repeats, `completed` when none was given) and of any other request is a
+/// 404; a cancel answers 202, or 400 once `started` is set; an estimate a price. `scripted`, when set, is
+/// what the next submission is answered with instead.
 #[derive(Clone, Default)]
 struct Higgsfield {
     calls: Arc<Mutex<Vec<Call>>>,
     statuses: Arc<Mutex<VecDeque<&'static str>>>,
     scripted: Arc<Mutex<Option<(StatusCode, Value)>>>,
+    started: Arc<AtomicBool>,
 }
 
 impl Higgsfield {
@@ -72,10 +77,18 @@ impl Higgsfield {
         let path = parts.uri.path().trim_matches('/').to_string();
         let segments: Vec<&str> = path.split('/').collect();
         match (parts.method.as_str(), segments.as_slice()) {
-            ("GET", ["requests", id, "status"]) => {
+            ("GET", ["requests", id, "status"]) if *id == JOB => {
                 let status = self.next_status();
                 answer(StatusCode::OK, status_body(&origin, id, status))
             }
+            ("GET", ["requests", _, "status"]) => answer(
+                StatusCode::NOT_FOUND,
+                json!({"detail": "Request not found"}),
+            ),
+            ("POST", ["requests", _, "cancel"]) if self.started.load(Ordering::SeqCst) => answer(
+                StatusCode::BAD_REQUEST,
+                json!({"detail": "The request has already started and can no longer be canceled"}),
+            ),
             ("POST", ["requests", _, "cancel"]) => StatusCode::ACCEPTED.into_response(),
             ("POST", ["estimate", _, ..]) => answer(StatusCode::OK, json!({"usd": "0.0125"})),
             ("POST", ["files", "generate-upload-url"]) => answer(
@@ -97,6 +110,11 @@ impl Higgsfield {
 
     fn answer_next(&self, status: StatusCode, body: Value) {
         *self.scripted.lock().unwrap() = Some((status, body));
+    }
+
+    /// What the status reads to come will say, in order; the last word repeats.
+    fn will_say(&self, statuses: &[&'static str]) {
+        *self.statuses.lock().unwrap() = statuses.iter().copied().collect();
     }
 
     fn next_status(&self) -> &'static str {
@@ -149,6 +167,9 @@ fn status_body(origin: &str, id: &str, status: &str) -> Value {
 /// not reach either can be seen not to.
 struct Fixture {
     proxy: TestProxy,
+    /// A second view of the bus, for the changes to rows already written: `proxy.events` is read for the
+    /// completed records, and a reader of one kind lets the other go by.
+    updates: EventReceiver,
     higgsfield: Higgsfield,
     /// The mock's own origin, which is what it names its job URLs on.
     origin: String,
@@ -167,8 +188,10 @@ async fn unified(opts: Options) -> Fixture {
         (Backend::LmStudio, spawn_upstream(lms_router).await),
         (Backend::OpenAi, spawn_upstream(openai_router).await),
     ]);
+    let proxy = start_unified(targets, RoutingTable::default(), opts);
     Fixture {
-        proxy: start_unified(targets, RoutingTable::default(), opts),
+        updates: proxy.ctx.events.subscribe(),
+        proxy,
         higgsfield,
         origin,
         lmstudio,
@@ -177,18 +200,67 @@ async fn unified(opts: Options) -> Fixture {
     }
 }
 
+/// The unified listener with a real store behind it, which is what a job's row is followed through.
+async fn stored(opts: Options) -> (Fixture, Store, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = gateway_core::store::open(&dir.path().join("t.db"))
+        .await
+        .unwrap();
+    let session_id = store.writer.start_session("test").await.unwrap();
+    let fx = unified(Options {
+        store: Some(store.writer.clone()),
+        session_id,
+        ..opts
+    })
+    .await;
+    (fx, store, dir)
+}
+
+/// The next change to a row already written, within five seconds.
+async fn next_update(updates: &mut EventReceiver) -> (RequestRecord, RecordChange) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match updates.recv().await.expect("bus open").as_ref() {
+                GatewayEvent::RequestUpdated { record, change } => {
+                    return (*record.clone(), *change);
+                }
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .expect("an update within five seconds")
+}
+
+/// No row changed within `wait`.
+async fn no_update_within(updates: &mut EventReceiver, wait: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match tokio::time::timeout_at(deadline, updates.recv()).await {
+            Ok(Ok(event)) => {
+                if matches!(event.as_ref(), GatewayEvent::RequestUpdated { .. }) {
+                    return false;
+                }
+            }
+            Ok(Err(_)) | Err(_) => return true,
+        }
+    }
+}
+
 /// A listener of Higgsfield's own (`[backends.higgsfield] listen`): no prefix, nothing else behind it.
 async fn own_listener(opts: Options) -> Fixture {
     let higgsfield = Higgsfield::default();
     let origin = spawn_upstream(higgsfield.router()).await;
+    let proxy = start_proxy(
+        origin.clone(),
+        Options {
+            backend: Backend::Higgsfield,
+            ..opts
+        },
+    );
     Fixture {
-        proxy: start_proxy(
-            origin.clone(),
-            Options {
-                backend: Backend::Higgsfield,
-                ..opts
-            },
-        ),
+        updates: proxy.ctx.events.subscribe(),
+        proxy,
         higgsfield,
         origin,
         lmstudio: SeenLog::default(),
@@ -210,6 +282,30 @@ impl Fixture {
         self.client
             .get(format!("{}{path}", self.proxy.url))
             .header(header::AUTHORIZATION, KEY)
+    }
+
+    /// Submits a generation under the prefix and gives its record.
+    async fn submit(&mut self) -> RequestRecord {
+        let resp = self
+            .post("/higgsfield/z-image/turbo", r#"{"prompt":"a lighthouse"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let _ = resp.text().await.unwrap();
+        next_record(&mut self.proxy.events).await
+    }
+
+    /// Reads the job's status under the prefix; gives Higgsfield's answer and the read's own record.
+    async fn poll(&mut self) -> (Value, RequestRecord) {
+        let resp = self
+            .get(&format!("/higgsfield/requests/{JOB}/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        (body, next_record(&mut self.proxy.events).await)
     }
 }
 
@@ -776,4 +872,313 @@ async fn the_stored_answer_is_the_one_the_client_received() {
         .expect("stored");
     assert_eq!(detail.record.job_id.as_deref(), Some(JOB));
     assert!(detail.record.job_pending);
+}
+
+/// One generation, one row. The submission's row follows the job through the status reads that pass by:
+/// `queued` is what the receipt said, `in_progress` moves it on, and the end gives the row the
+/// generation's own time and puts the final answer where the receipt stood. Each status read is a
+/// passthrough row that names the job.
+#[tokio::test]
+async fn a_job_is_followed_from_its_receipt_to_its_end() {
+    let (mut fx, store, _dir) = stored(Options::default()).await;
+    fx.higgsfield
+        .will_say(&["queued", "in_progress", "in_progress", "completed"]);
+    let submission = fx.submit().await;
+    assert!(submission.job_pending);
+    assert_eq!(submission.stop_reason.as_deref(), Some("queued"));
+
+    let (answer, read) = fx.poll().await;
+    assert_eq!(answer["status"], "queued");
+    assert_eq!(
+        answer["status_url"],
+        format!("{}/higgsfield/requests/{JOB}/status", fx.proxy.url),
+        "a status read's own URLs are moved like the receipt's"
+    );
+    assert_eq!(read.api_format, ApiFormat::Passthrough);
+    assert_eq!(read.job_id.as_deref(), Some(JOB));
+    assert!(
+        !read.job_pending,
+        "the read asks about the job, it owns none"
+    );
+    assert_eq!(read.outcome, Outcome::Completed);
+    assert!(
+        no_update_within(&mut fx.updates, Duration::from_millis(200)).await,
+        "queued is what the row says already"
+    );
+
+    let (answer, _) = fx.poll().await;
+    assert_eq!(answer["status"], "in_progress");
+    let (row, change) = next_update(&mut fx.updates).await;
+    assert_eq!(change, RecordChange::JobStatus);
+    assert_eq!(row.id, submission.id);
+    assert_eq!(row.stop_reason.as_deref(), Some("in_progress"));
+    assert!(row.job_pending);
+    assert_eq!(row.total_ms, submission.total_ms);
+
+    let _ = fx.poll().await;
+    assert!(
+        no_update_within(&mut fx.updates, Duration::from_millis(200)).await,
+        "the same status again changes nothing"
+    );
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let (answer, _) = fx.poll().await;
+    assert_eq!(answer["status"], "completed");
+    let (row, change) = next_update(&mut fx.updates).await;
+    assert_eq!(change, RecordChange::JobFinished);
+    assert_eq!(row.id, submission.id);
+    assert_eq!(row.stop_reason.as_deref(), Some("completed"));
+    assert!(!row.job_pending);
+    assert_eq!(row.outcome, Outcome::Completed);
+    assert!(
+        row.total_ms >= 30.0 && row.total_ms > submission.total_ms,
+        "the generation's time, not the submission's: {} vs {}",
+        row.total_ms,
+        submission.total_ms
+    );
+    assert!(row.ended_at > submission.ended_at);
+    assert_eq!(
+        row.started_at.timestamp_millis(),
+        submission.started_at.timestamp_millis()
+    );
+    assert_eq!(row.model_resolved.as_deref(), Some("z-image/turbo"));
+    assert_eq!(row.path, "/higgsfield/z-image/turbo");
+
+    // The final answer, as the client received it, stands where the receipt stood; the prompt stays.
+    let id = submission.id;
+    let stored_answer = store
+        .reads
+        .run(move |c| gateway_core::store::read::get_body(c, id, Direction::Response))
+        .await
+        .unwrap()
+        .expect("an answer is stored");
+    let stored_json: Value = serde_json::from_str(&stored_answer.text).unwrap();
+    assert_eq!(stored_json, answer);
+    assert_eq!(
+        stored_json["images"][0]["url"],
+        "https://cdn.example.com/output/picture.png"
+    );
+    assert_eq!(
+        stored_answer.content_type.as_deref(),
+        Some("application/json")
+    );
+    let prompt = store
+        .reads
+        .run(move |c| gateway_core::store::read::get_body(c, id, Direction::Request))
+        .await
+        .unwrap()
+        .expect("the prompt stays");
+    assert_eq!(prompt.text, r#"{"prompt":"a lighthouse"}"#);
+    let detail = store
+        .reads
+        .run(move |c| gateway_core::store::read::get_request(c, id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        detail.record, row,
+        "the event carries the row as it is stored"
+    );
+
+    // A job ends once.
+    let _ = fx.poll().await;
+    assert!(no_update_within(&mut fx.updates, Duration::from_millis(200)).await);
+}
+
+/// A job that fails or is refused by moderation ends its row with that word, Higgsfield's reason, and a
+/// cost of zero: such a request is not charged.
+#[tokio::test]
+async fn a_job_that_fails_ends_its_row_with_the_reason_and_no_cost() {
+    for (status, reason) in [("failed", Some("Generation failed")), ("nsfw", None)] {
+        let (mut fx, _store, _dir) = stored(Options::default()).await;
+        fx.higgsfield.will_say(&[status]);
+        let submission = fx.submit().await;
+        let (answer, _) = fx.poll().await;
+        assert_eq!(answer["status"], status);
+        let (row, change) = next_update(&mut fx.updates).await;
+        assert_eq!(change, RecordChange::JobFinished);
+        assert_eq!(row.id, submission.id);
+        assert_eq!(row.stop_reason.as_deref(), Some(status));
+        assert!(!row.job_pending);
+        assert_eq!(row.error_summary.as_deref(), reason, "{status}");
+        assert_eq!(row.actual_cost_usd, Some(0.0), "{status}");
+        assert_eq!(
+            row.outcome,
+            Outcome::Completed,
+            "the submission itself was accepted"
+        );
+    }
+}
+
+/// A cancel that Higgsfield accepts is the job's end; one it refuses (the request had started) changes
+/// nothing, and reaches the client with Higgsfield's words.
+#[tokio::test]
+async fn an_accepted_cancel_ends_the_job_and_a_refused_one_does_not() {
+    let (mut fx, _store, _dir) = stored(Options::default()).await;
+    let submission = fx.submit().await;
+    fx.higgsfield.started.store(true, Ordering::SeqCst);
+    let cancel = format!("{}/higgsfield/requests/{JOB}/cancel", fx.proxy.url);
+    let resp = fx
+        .client
+        .post(&cancel)
+        .header(header::AUTHORIZATION, KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["detail"],
+        "The request has already started and can no longer be canceled"
+    );
+    let refused = next_record(&mut fx.proxy.events).await;
+    assert_eq!(
+        refused.outcome,
+        Outcome::Failed {
+            status: 400,
+            source: FailureSource::Upstream
+        }
+    );
+    assert_eq!(
+        refused.error_summary.as_deref(),
+        Some("The request has already started and can no longer be canceled")
+    );
+    assert_eq!(refused.job_id.as_deref(), Some(JOB));
+    assert!(no_update_within(&mut fx.updates, Duration::from_millis(200)).await);
+
+    fx.higgsfield.started.store(false, Ordering::SeqCst);
+    let resp = fx
+        .client
+        .post(&cancel)
+        .header(header::AUTHORIZATION, KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+    assert!(resp.bytes().await.unwrap().is_empty());
+    let call = fx.higgsfield.last();
+    assert_eq!(
+        (call.method.as_str(), call.path.as_str()),
+        ("POST", &*format!("/requests/{JOB}/cancel"))
+    );
+    assert_eq!(call.headers.get(header::AUTHORIZATION).unwrap(), KEY);
+    let accepted = next_record(&mut fx.proxy.events).await;
+    assert_eq!(accepted.status, Some(202));
+    assert_eq!(accepted.api_format, ApiFormat::Passthrough);
+    let (row, change) = next_update(&mut fx.updates).await;
+    assert_eq!(change, RecordChange::JobFinished);
+    assert_eq!(row.id, submission.id);
+    assert_eq!(row.stop_reason.as_deref(), Some("canceled"));
+    assert!(!row.job_pending);
+    assert_eq!(
+        row.actual_cost_usd,
+        Some(0.0),
+        "a canceled request is not charged"
+    );
+}
+
+/// The job is followed whether or not its status reads are recorded and its bodies kept: those two
+/// switches say what is stored of an exchange, not whether the gateway reads what the answer says.
+#[tokio::test]
+async fn a_job_is_followed_without_passthrough_rows_or_stored_bodies() {
+    let (mut fx, store, _dir) = stored(Options {
+        record_passthrough: false,
+        capture_bodies: false,
+        ..Default::default()
+    })
+    .await;
+    let submission = fx.submit().await;
+    let resp = fx
+        .get(&format!("/higgsfield/requests/{JOB}/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let _ = resp.text().await.unwrap();
+    let (row, change) = next_update(&mut fx.updates).await;
+    assert_eq!(change, RecordChange::JobFinished);
+    assert_eq!(row.id, submission.id);
+    assert_eq!(row.stop_reason.as_deref(), Some("completed"));
+    assert!(
+        no_record_within(&mut fx.proxy.events, Duration::from_millis(200)).await,
+        "the status read left no row"
+    );
+    assert_eq!(fx.proxy.ctx.inflight_count(), 0);
+    let id = submission.id;
+    let detail = store
+        .reads
+        .run(move |c| gateway_core::store::read::get_request(c, id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        detail.response_body.is_none(),
+        "no body was kept, so none is put in its place"
+    );
+    assert!(detail.request_body.is_none());
+    assert!(!detail.record.job_pending);
+}
+
+/// Answers that say nothing about the job change nothing: a request Higgsfield does not know (404), and
+/// a cancel that carries a body, which is scanned like any body bound for a provider instead.
+#[tokio::test]
+async fn an_answer_that_says_nothing_of_the_job_changes_no_row() {
+    let (mut fx, _store, _dir) = stored(Options::default()).await;
+    let _ = fx.submit().await;
+    let resp = fx
+        .get("/higgsfield/requests/another-request/status")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["detail"], "Request not found");
+    let read = next_record(&mut fx.proxy.events).await;
+    assert_eq!(
+        read.outcome,
+        Outcome::Failed {
+            status: 404,
+            source: FailureSource::Upstream
+        }
+    );
+    assert_eq!(read.error_summary.as_deref(), Some("Request not found"));
+    assert_eq!(read.job_id.as_deref(), Some("another-request"));
+
+    let resp = fx
+        .post(&format!("/higgsfield/requests/{JOB}/cancel"), "{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+    let scanned = next_record(&mut fx.proxy.events).await;
+    assert_eq!(scanned.api_format, ApiFormat::CloudPassthrough);
+    assert!(no_update_within(&mut fx.updates, Duration::from_millis(200)).await);
+}
+
+/// Without a store there is no row to follow: the calls are forwarded and answered as always.
+#[tokio::test]
+async fn without_a_store_status_reads_are_forwarded_and_nothing_is_followed() {
+    let mut fx = own_listener(Options::default()).await;
+    let resp = fx
+        .post("/z-image/turbo", r#"{"prompt":"a lighthouse"}"#)
+        .send()
+        .await
+        .unwrap();
+    let _ = resp.text().await.unwrap();
+    let _ = next_record(&mut fx.proxy.events).await;
+    let resp = fx
+        .get(&format!("/requests/{JOB}/status"))
+        .send()
+        .await
+        .unwrap();
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["status"], "completed");
+    assert_eq!(
+        body["status_url"],
+        format!("{}/requests/{JOB}/status", fx.proxy.url)
+    );
+    let read = next_record(&mut fx.proxy.events).await;
+    assert_eq!(read.routed_by.as_deref(), Some("listener"));
+    assert_eq!(read.job_id.as_deref(), Some(JOB));
+    assert!(no_update_within(&mut fx.updates, Duration::from_millis(200)).await);
 }

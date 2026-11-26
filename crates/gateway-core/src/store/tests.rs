@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::read::{self, FindingFilter, RequestFilter, SeriesMetric, SeriesQuery};
 use super::retention::RetentionPolicy;
-use super::{open, open_writer_connection, rows, temp_db_path};
+use super::{JobUpdate, open, open_writer_connection, rows, temp_db_path};
 use crate::types::{
     Alert, AlertKind, ApiFormat, Backend, BackendGroup, Body, Direction, DlpAction, FailureSource,
     Finding, FindingCategory, HardwareSample, ModelInfo, ModelState, Outcome, ProcStats,
@@ -356,6 +356,371 @@ fn body(request_id: Uuid, direction: Direction, text: &str) -> Body {
         is_text: true,
         text: text.to_string(),
     }
+}
+
+const JOB: &str = "6f1c9a52-3d1e-4c0b-9a57-2f0e8d7b4c11";
+const RECEIPT: &str = r#"{"status":"queued","request_id":"6f1c9a52-3d1e-4c0b-9a57-2f0e8d7b4c11"}"#;
+const FINISHED: &str = r#"{"status":"completed","request_id":"6f1c9a52-3d1e-4c0b-9a57-2f0e8d7b4c11","images":[{"url":"https://cdn.example.com/output/lighthouse.png"}]}"#;
+
+/// What a status read said about `JOB`, seen now.
+fn job_update(status: &str, terminal: bool) -> JobUpdate {
+    JobUpdate {
+        backend: Backend::Higgsfield,
+        job_id: JOB.to_string(),
+        status: status.to_string(),
+        terminal,
+        charged: status == "completed",
+        error: None,
+        seen_at: rows::from_ms(rows::ms(Utc::now())),
+        body: None,
+    }
+}
+
+/// The ids of the non-passthrough rows whose stored bodies match `word`.
+async fn rows_matching(store: &super::Store, word: &str) -> Vec<Uuid> {
+    let word = word.to_string();
+    store
+        .reads
+        .run(move |c| {
+            read::list_requests(
+                c,
+                &RequestFilter {
+                    limit: 10,
+                    q: Some(word),
+                    ..Default::default()
+                },
+            )
+        })
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|item| item.record.id)
+        .collect()
+}
+
+/// A job's row follows its status and ends once: `queued`, `in_progress`, then the end, which gives the
+/// row the generation's own time and puts the final answer where the receipt stood.
+#[tokio::test]
+async fn a_job_moves_through_its_statuses_and_ends_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&temp_db_path(&dir)).await.unwrap();
+    let session = store.writer.start_session("t").await.unwrap();
+    let mut submission = higgsfield_submission(session, JOB, 40_000);
+    submission.actual_cost_usd = Some(0.0125);
+    store
+        .writer
+        .persist_request(
+            submission.clone(),
+            vec![
+                body(
+                    submission.id,
+                    Direction::Request,
+                    r#"{"prompt":"a lighthouse"}"#,
+                ),
+                body(submission.id, Direction::Response, RECEIPT),
+            ],
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows_matching(&store, "queued").await, [submission.id]);
+
+    let changed = store
+        .writer
+        .update_job(job_update("in_progress", false))
+        .await
+        .unwrap();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].id, submission.id);
+    assert_eq!(changed[0].stop_reason.as_deref(), Some("in_progress"));
+    assert!(changed[0].job_pending);
+    assert_eq!(
+        (changed[0].ended_at, changed[0].total_ms),
+        (submission.ended_at, submission.total_ms),
+        "a status that does not end the job leaves the row's times alone"
+    );
+    assert_eq!(
+        changed[0].request_headers, submission.request_headers,
+        "the row comes back whole"
+    );
+    assert!(
+        store
+            .writer
+            .update_job(job_update("in_progress", false))
+            .await
+            .unwrap()
+            .is_empty(),
+        "the same status again changes nothing"
+    );
+
+    let mut end = job_update("completed", true);
+    end.body = Some(body(Uuid::nil(), Direction::Request, FINISHED));
+    let changed = store.writer.update_job(end.clone()).await.unwrap();
+    assert_eq!(changed.len(), 1);
+    let finished = &changed[0];
+    assert!(!finished.job_pending);
+    assert_eq!(finished.stop_reason.as_deref(), Some("completed"));
+    assert_eq!(finished.outcome, Outcome::Completed);
+    assert_eq!(finished.ended_at, end.seen_at);
+    assert_eq!(
+        finished.total_ms,
+        (rows::ms(end.seen_at) - rows::ms(submission.started_at)) as f64,
+        "from the submission to the moment the end was seen"
+    );
+    assert!(finished.total_ms > 40_000.0, "{}", finished.total_ms);
+    assert!(finished.timings_estimated);
+    assert_eq!(
+        finished.actual_cost_usd,
+        Some(0.0125),
+        "a completed job is charged"
+    );
+    assert_eq!(finished.started_at, submission.started_at);
+    assert_eq!(finished.job_id.as_deref(), Some(JOB));
+
+    // The final answer stands where the receipt stood, under the row's own id, and the index follows.
+    let id = submission.id;
+    let answer = store
+        .reads
+        .run(move |c| read::get_body(c, id, Direction::Response))
+        .await
+        .unwrap()
+        .expect("an answer is stored");
+    assert_eq!(answer.text, FINISHED);
+    assert_eq!(answer.request_id, submission.id);
+    assert_eq!(answer.direction, Direction::Response);
+    assert_eq!(answer.original_bytes, FINISHED.len() as u64);
+    let request = store
+        .reads
+        .run(move |c| read::get_body(c, id, Direction::Request))
+        .await
+        .unwrap()
+        .expect("the prompt stays");
+    assert_eq!(request.text, r#"{"prompt":"a lighthouse"}"#);
+    assert_eq!(rows_matching(&store, "lighthouse").await, [submission.id]);
+    assert_eq!(rows_matching(&store, "images").await, [submission.id]);
+    assert!(
+        rows_matching(&store, "queued").await.is_empty(),
+        "the receipt is out of the index"
+    );
+    // A job ends once: a second read of the finished request, or a late status, changes nothing.
+    for late in [
+        job_update("completed", true),
+        job_update("failed", true),
+        job_update("in_progress", false),
+    ] {
+        assert!(store.writer.update_job(late).await.unwrap().is_empty());
+    }
+    let detail = store
+        .reads
+        .run(move |c| read::get_request(c, id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&detail.record, finished);
+}
+
+/// A job that failed, was refused or was canceled is not charged, whatever was estimated for it, and
+/// keeps the provider's reason.
+#[tokio::test]
+async fn a_job_that_is_not_charged_costs_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&temp_db_path(&dir)).await.unwrap();
+    let session = store.writer.start_session("t").await.unwrap();
+    for (job, status, estimate) in [
+        ("job-failed", "failed", Some(0.0125)),
+        ("job-nsfw", "nsfw", Some(0.05)),
+        ("job-canceled", "canceled", None),
+    ] {
+        let mut submission = higgsfield_submission(session, job, 5000);
+        submission.actual_cost_usd = estimate;
+        store
+            .writer
+            .persist_request(submission.clone(), vec![], vec![])
+            .await
+            .unwrap();
+        let mut end = job_update(status, true);
+        end.job_id = job.to_string();
+        end.error = (status == "failed").then(|| "Generation failed".to_string());
+        let changed = store.writer.update_job(end).await.unwrap();
+        assert_eq!(changed.len(), 1, "{status}");
+        assert_eq!(changed[0].actual_cost_usd, Some(0.0), "{status}");
+        assert_eq!(changed[0].stop_reason.as_deref(), Some(status));
+        assert!(!changed[0].job_pending);
+        assert_eq!(
+            changed[0].outcome,
+            Outcome::Completed,
+            "the exchange that submitted it completed; how the job ended is its stop reason"
+        );
+        assert_eq!(
+            changed[0].error_summary.as_deref(),
+            (status == "failed").then_some("Generation failed")
+        );
+    }
+    let from = Utc::now() - Duration::hours(1);
+    let to = Utc::now() + Duration::hours(1);
+    let spend = store
+        .reads
+        .run(move |c| read::cloud_spend(c, from, to))
+        .await
+        .unwrap();
+    assert_eq!(
+        (spend[0].requests, spend[0].unpriced, spend[0].spend_usd),
+        (3, 0, 0.0)
+    );
+}
+
+/// The final answer replaces a stored receipt and never adds a body: where bodies were not captured, or
+/// the operator deleted them, none comes back. The row is updated all the same.
+#[tokio::test]
+async fn a_jobs_answer_does_not_bring_back_a_body_that_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&temp_db_path(&dir)).await.unwrap();
+    let session = store.writer.start_session("t").await.unwrap();
+    let submission = higgsfield_submission(session, JOB, 5000);
+    store
+        .writer
+        .persist_request(
+            submission.clone(),
+            vec![
+                body(submission.id, Direction::Request, "{}"),
+                body(submission.id, Direction::Response, RECEIPT),
+            ],
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.writer.delete_bodies(submission.id).await.unwrap(), 2);
+    let mut end = job_update("completed", true);
+    end.body = Some(body(Uuid::nil(), Direction::Response, FINISHED));
+    let changed = store.writer.update_job(end).await.unwrap();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].stop_reason.as_deref(), Some("completed"));
+    let id = submission.id;
+    let detail = store
+        .reads
+        .run(move |c| read::get_request(c, id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(detail.response_body.is_none());
+    assert!(detail.request_body.is_none());
+    assert!(rows_matching(&store, "lighthouse").await.is_empty());
+}
+
+/// An update finds its rows by backend and job, and only pending ones: a job this gateway did not see
+/// submitted changes nothing, the rows of the calls that asked about a job are not its owner, and a
+/// repeated submission (one idempotency key, two rows) ends with the job on both.
+#[tokio::test]
+async fn an_update_touches_the_pending_rows_of_its_own_job_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&temp_db_path(&dir)).await.unwrap();
+    let session = store.writer.start_session("t").await.unwrap();
+    let first = higgsfield_submission(session, JOB, 9000);
+    let replay = higgsfield_submission(session, JOB, 8000);
+    let other = higgsfield_submission(session, "another-job", 7000);
+    let mut poll = record(
+        session,
+        Backend::Higgsfield,
+        ApiFormat::Passthrough,
+        Outcome::Completed,
+        6000,
+    );
+    poll.job_id = Some(JOB.to_string());
+    poll.stop_reason = None;
+    for rec in [&first, &replay, &other, &poll] {
+        store
+            .writer
+            .persist_request(rec.clone(), vec![], vec![])
+            .await
+            .unwrap();
+    }
+    let mut unknown = job_update("completed", true);
+    unknown.job_id = "never-submitted-here".into();
+    assert!(store.writer.update_job(unknown).await.unwrap().is_empty());
+    let mut elsewhere = job_update("completed", true);
+    elsewhere.backend = Backend::Gemini;
+    assert!(store.writer.update_job(elsewhere).await.unwrap().is_empty());
+
+    let mut changed = store
+        .writer
+        .update_job(job_update("completed", true))
+        .await
+        .unwrap();
+    changed.sort_by_key(|r| r.started_at);
+    assert_eq!(
+        changed.iter().map(|r| r.id).collect::<Vec<_>>(),
+        [first.id, replay.id]
+    );
+    for (id, expected) in [(other.id, &other), (poll.id, &poll)] {
+        let detail = store
+            .reads
+            .run(move |c| read::get_request(c, id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&detail.record, expected, "untouched");
+    }
+}
+
+/// A job whose end never passed through the gateway stops being pending after a day and keeps what was
+/// last seen of it.
+#[tokio::test]
+async fn retention_releases_a_job_that_was_never_seen_to_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&temp_db_path(&dir)).await.unwrap();
+    let session = store.writer.start_session("t").await.unwrap();
+    let mut abandoned = higgsfield_submission(session, "abandoned", 25 * 3_600_000);
+    abandoned.actual_cost_usd = Some(0.0125);
+    let recent = higgsfield_submission(session, "recent", 23 * 3_600_000);
+    for rec in [&abandoned, &recent] {
+        store
+            .writer
+            .persist_request(rec.clone(), vec![], vec![])
+            .await
+            .unwrap();
+    }
+    let policy = RetentionPolicy::from_config(&crate::config::CaptureConfig::default());
+    let report = store
+        .writer
+        .run_retention(policy.clone(), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(report.pending_jobs_released, 1);
+    let id = abandoned.id;
+    let released = store
+        .reads
+        .run(move |c| read::get_request(c, id))
+        .await
+        .unwrap()
+        .unwrap()
+        .record;
+    assert!(!released.job_pending);
+    assert_eq!(released.stop_reason.as_deref(), Some("queued"));
+    assert_eq!(
+        released.actual_cost_usd,
+        Some(0.0125),
+        "nothing says it was not charged"
+    );
+    let id = recent.id;
+    let still = store
+        .reads
+        .run(move |c| read::get_request(c, id))
+        .await
+        .unwrap()
+        .unwrap()
+        .record;
+    assert!(still.job_pending);
+    let again = store
+        .writer
+        .run_retention(policy, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(again.pending_jobs_released, 0);
+    // A late end finds no pending row.
+    let mut late = job_update("completed", true);
+    late.job_id = "abandoned".into();
+    assert!(store.writer.update_job(late).await.unwrap().is_empty());
 }
 
 fn finding(request_id: Uuid) -> Finding {

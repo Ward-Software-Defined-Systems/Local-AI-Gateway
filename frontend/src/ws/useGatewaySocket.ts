@@ -58,6 +58,16 @@ export function useGatewaySocket() {
             void queryClient.invalidateQueries({ queryKey: ['cost'] })
             if (message.record.finding_count > 0) void queryClient.invalidateQueries({ queryKey: ['findings'] })
             break
+          case 'request_updated':
+            // What REST serves about this row is stale: its list entry, its detail, its response body
+            // (a finished job's answer replaces the receipt) and the spend it counts in.
+            void queryClient.invalidateQueries({ queryKey: ['requests'] })
+            void queryClient.invalidateQueries({ queryKey: ['recent-requests'] })
+            void queryClient.invalidateQueries({ queryKey: ['request', message.record.id] })
+            void queryClient.invalidateQueries({ queryKey: ['body', message.record.id] })
+            void queryClient.invalidateQueries({ queryKey: ['spend'] })
+            void queryClient.invalidateQueries({ queryKey: ['series'] })
+            break
           case 'alert':
             void queryClient.invalidateQueries({ queryKey: ['alerts'] })
             void queryClient.invalidateQueries({ queryKey: ['status'] })
