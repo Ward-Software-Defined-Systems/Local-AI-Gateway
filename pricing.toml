@@ -6,6 +6,9 @@
 # long-context tiers (Claude Haiku 5.5 and Gemini 3.1 Pro charge more past 100K / 200K prompt tokens, so
 # the figure is a lower bound there). Gemini 4 Argon is a promotional rate until 2026-11-30 (then 4.00 /
 # 20.00) and the Gemini 3.6 / 3.8 Flash models until 2026-12-31 (then 1.50 / 7.50).
+# Higgsfield has no rows here: it bills by the generation, not by the token, and publishes no price list.
+# The cost of a Higgsfield request is what its own estimate endpoint says that request costs (README >
+# Higgsfield, `[backends.higgsfield] estimate_cost`).
 # Override in the user config file (location in README > Files), e.g. to use
 # Gemini's rate for prompts over 200K tokens:
 #   [pricing.providers.google.models.gemini-3-1-pro]

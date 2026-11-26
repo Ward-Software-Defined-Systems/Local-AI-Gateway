@@ -1,6 +1,6 @@
 # WSDS Local AI Gateway
 
-A monitoring, inspection and data-loss-prevention reverse proxy for local LLM servers, with a web dashboard. It sits in front of **LM Studio** and **Ollama**, records every request's tokens, time to first token and throughput, prices them at frontier-API list rates, keeps a searchable copy of each request for debugging, scans prompts and replies for secrets and personal data, alerts you, and shows hardware telemetry, all from one binary. A unified listener routes by model name to those two servers or to **Anthropic**, **Gemini** and **OpenAI**, so the same scanning, recording and cost tracking covers the traffic that really leaves the machine.
+A monitoring, inspection and data-loss-prevention reverse proxy for local LLM servers, with a web dashboard. It sits in front of **LM Studio** and **Ollama**, records every request's tokens, time to first token and throughput, prices them at frontier-API list rates, keeps a searchable copy of each request for debugging, scans prompts and replies for secrets and personal data, alerts you, and shows hardware telemetry, all from one binary. A unified listener routes by model name to those two servers or to **Anthropic**, **Gemini** and **OpenAI**, and carries **Higgsfield**'s image and video generation API under a prefix of its own, so the same scanning, recording and cost tracking covers the traffic that really leaves the machine.
 
 It replaces the two terminal monitors it grew out of, [LMS-Monitor](https://github.com/Ward-Software-Defined-Systems/LMS-Monitor) and [Ollama-Monitor](https://github.com/Ward-Software-Defined-Systems/Ollama-Monitor).
 
@@ -9,12 +9,13 @@ It replaces the two terminal monitors it grew out of, [LMS-Monitor](https://gith
 ## Features
 
 - **Reverse proxy for both local backends.** One listener per backend, byte-transparent: clients see exactly what LM Studio or Ollama sent. Streams are teed, never buffered. WebSocket clients (the LM Studio SDK) are tunnelled.
-- **One unified listener for everything.** A single port that picks the backend per request: an explicit prefix (`/anthropic/…`, `/openai/…`, `/gemini/…`, `/lmstudio/…`, `/ollama/…`), a provider-specific path (`/api/v0/*`, `/api/*`, `/v1beta/*`), the model (your aliases, the live LM Studio and Ollama model lists, a `provider/model` spelling, your prefix routes, then `claude-*`, `gemini-*` and `gpt-*`), a provider header, or the configured default. Standard paths stay standard, so a client only changes its base URL. Nothing is translated: each provider is reached in a format it speaks, and a mismatch is a clear 400.
-- **Cloud providers as backends.** Anthropic, Gemini and OpenAI are reached over HTTPS with the client's own key, which the gateway forwards to the provider the request resolved to and never stores. Every request to them is cloud egress: scanned under the cloud policy, recorded with its bodies, and priced at the provider's list price as real spend. A header that belongs to another provider's API is refused before anything is sent.
-- **Every API format parsed.** OpenAI chat, completions, embeddings and Responses; Anthropic Messages; Gemini `generateContent`, `streamGenerateContent`, `embedContent` and the Interactions API (`/v1beta/interactions`, text and image generation); Ollama native chat, generate and embeddings; LM Studio native `/api/v0`. Tokens, time to first token, tokens per second and stop reasons per request; estimates are marked `~` when an engine gave no counts.
+- **One unified listener for everything.** A single port that picks the backend per request: an explicit prefix (`/anthropic/…`, `/openai/…`, `/gemini/…`, `/higgsfield/…`, `/lmstudio/…`, `/ollama/…`), a provider-specific path (`/api/v0/*`, `/api/*`, `/v1beta/*`), the model (your aliases, the live LM Studio and Ollama model lists, a `provider/model` spelling, your prefix routes, then `claude-*`, `gemini-*` and `gpt-*`), a provider header, or the configured default. Standard paths stay standard, so a client only changes its base URL. Nothing is translated: each provider is reached in a format it speaks, and a mismatch is a clear 400.
+- **Cloud providers as backends.** Anthropic, Gemini, OpenAI and Higgsfield are reached over HTTPS with the client's own key, which the gateway forwards to the provider the request resolved to and never stores. Every request to them is cloud egress: scanned under the cloud policy, recorded with its bodies, and priced as real spend (at the provider's list price; for Higgsfield, at what its own estimate says the request costs). A header that belongs to another provider's API is refused before anything is sent.
+- **Every API format parsed.** OpenAI chat, completions, embeddings and Responses; Anthropic Messages; Gemini `generateContent`, `streamGenerateContent`, `embedContent` and the Interactions API (`/v1beta/interactions`, text and image generation); Ollama native chat, generate and embeddings; LM Studio native `/api/v0`; Higgsfield generations, whose model is the path. Tokens, time to first token, tokens per second and stop reasons per request; estimates are marked `~` when an engine gave no counts.
+- **Generations that answer later, as one row.** Higgsfield answers a generation with a receipt and delivers the result on a later status read. The gateway keeps one row per generation and updates it as those reads pass through: how the generation ended, how long it took, the final answer with the picture's address, and its cost.
 - **Overview, LM Studio, Ollama and Cloud tabs**: the live feed, loaded and cloud models, hardware (CPU, memory, GPU, and ANE power on macOS or VRAM on Linux), rolling 1m/5m/15m/session windows, hypothetical frontier cost for local traffic and real spend per provider for cloud traffic, charts.
 - **Requests inspector**: keyset-paginated history with filters and full-text search over bodies, each request with its request and response bodies, reassembled reply text, headers, chunk timeline, findings, how it was routed, copy-as-curl and download.
-- **DLP**: 38 built-in rules (cloud keys, tokens, private keys, JWTs, database URLs, payment cards, IBANs, social security numbers, emails, phones) plus your own regexes and exact known secrets. Findings carry a fingerprint and a masked preview, never the value. Stored copies are redacted. Requests to Ollama cloud models or to Anthropic, Gemini and OpenAI carrying a secret are **blocked** before they leave the machine.
+- **DLP**: 38 built-in rules (cloud keys, tokens, private keys, JWTs, database URLs, payment cards, IBANs, social security numbers, emails, phones) plus your own regexes and exact known secrets. Findings carry a fingerprint and a masked preview, never the value. Stored copies are redacted. Requests to Ollama cloud models or to Anthropic, Gemini, OpenAI and Higgsfield carrying a secret are **blocked** before they leave the machine.
 - **Alerts**: in-app alert centre, desktop notifications (macOS and Linux desktops) and a webhook, throttled per rule so one noisy client cannot flood you. Backend outages and recoveries alert too.
 - **Hot reload**: DLP rules, policy, alerts, capture limits and prices change without a restart, from the Settings tab or with SIGHUP.
 - **Runs as a service**: a launchd agent on macOS, a systemd user unit on Linux, installed with one command.
@@ -96,7 +97,7 @@ The `lms` CLI talks to LM Studio's internal port and is unaffected.
 
 ### The unified listener
 
-`[unified]` listens on `127.0.0.1:4000` by default and serves every enabled backend, the three cloud providers included. Point a client's base URL at it and keep the standard paths; the model decides where the request goes. An agent application that speaks the standard Anthropic, Gemini and OpenAI-compatible endpoints needs nothing but its base URLs changed:
+`[unified]` listens on `127.0.0.1:4000` by default and serves every enabled backend, the cloud providers included. Point a client's base URL at it and keep the standard paths; the model decides where the request goes. An agent application that speaks the standard Anthropic, Gemini and OpenAI-compatible endpoints needs nothing but its base URLs changed:
 
 | Client | Setting |
 |---|---|
@@ -105,9 +106,29 @@ The `lms` CLI talks to LM Studio's internal port and is unaffected.
 | OpenAI-compatible SDKs and tools | `OPENAI_BASE_URL=http://<host>:4000/v1` (`gpt-*` to OpenAI; `claude-*` and `gemini-*` through those providers' OpenAI-compatible endpoints; local ids to LM Studio or Ollama) |
 | Ollama CLI and native clients | `OLLAMA_HOST=<host>:4000` (`/api/*` always goes to Ollama) |
 | Forcing a target | prefix the path: `http://<host>:4000/anthropic/v1/messages`, `/openai/v1/…`, `/gemini/v1beta/…`, `/lmstudio/api/v0/…`, `/ollama/api/…` |
+| Higgsfield clients | base URL `http://<host>:4000/higgsfield`; the prefix is the only way in (see "Higgsfield" below) |
 | Aliases | `[unified.aliases] fast = "ollama/gemma4:12b-mlx"`; the client asks for `fast`, the gateway rewrites the model for Ollama |
 
 Clients send their own provider keys, as they do today; the gateway forwards a key only to the provider the request resolved to. `GET /v1/models` on the unified port answers with the local servers' models and your aliases merged into one OpenAI-style list, unless a provider header (`anthropic-version`, `x-goog-api-key`, `openai-organization`) names a provider, in which case that provider's list is fetched. Requests that no rule decides go to `default_backend` (LM Studio); the prefix is the escape hatch. WebSocket upgrades are tunnelled to local backends only, since a tunnel cannot be scanned. Every response from a proxy listener, the per-backend ones included, carries `x-local-ai-gateway: <version>`, so a client can check that it is talking to the gateway before it routes provider traffic through it; an agent application can do that with one `GET /v1/models` against the unified port.
+
+### Higgsfield
+
+Higgsfield generates images and video, and its API is not shaped like a language model's. A request names its model in the path (`POST /xai/grok-imagine-image-2.0`) and carries no `model` field, so nothing can be routed to it by model. Its clients take the `/higgsfield` prefix of the unified listener as their base URL, or a listener of their own (`[backends.higgsfield] listen`), and keep sending their own key:
+
+| Client | Setting |
+|---|---|
+| Any HTTP client | base URL `http://<host>:4000/higgsfield`, with `Authorization: Key <key id>:<key secret>` as always |
+| Python SDK (`higgsfield-client`) | `SyncClient(base_url="http://<host>:4000/higgsfield")`, or `AsyncClient` with the same argument |
+| JavaScript SDK (`@higgsfield/client/v2`) | `config({ baseURL: "http://<host>:4000/higgsfield", credentials: "<key id>:<key secret>" })` |
+
+A generation is asynchronous. The submission is answered at once with a receipt (`{"status": "queued", "request_id", "status_url", "cancel_url"}`), and the client then reads the request's status until it ends `completed`, `failed`, `nsfw` or `canceled`. The gateway follows that:
+
+- **One row per generation.** The submission is the row in the feed and in the Requests tab, with the endpoint as its model and the prompt as its request body. Each status read that passes through moves the row on: `queued…`, `in_progress…`, then the end, which gives the row the time the generation took and puts the final status, the one that names the picture's address, in place of the stored receipt. The status reads themselves are passthrough rows that name the job.
+- **The job URLs point back at the gateway.** Higgsfield names `status_url` and `cancel_url` on its own host, and a client that follows them (the Python SDK does) would leave the gateway after its first call. The gateway moves those two URLs to the address the client used, for example `http://<host>:4000/higgsfield/requests/<id>/status`. It is the only change the gateway makes to any response; `rewrite_job_urls = false` turns it off.
+- **The cost is Higgsfield's own estimate.** Its answers carry no cost and it publishes no price list, but `POST /estimate/<model>` says what a request costs. Once a generation is accepted the gateway asks that question, with the same body and the client's own key, and records the answer. A generation that fails, is refused by moderation or is canceled is not charged, and counts nothing. This is one request per generation that the client did not make; `estimate_cost = false` turns it off, and Higgsfield's spend then shows as unpriced.
+- **Secrets are stopped as for any provider.** The submission's body is scanned under the cloud policy before it is sent, and a block is answered in Higgsfield's own error shape (`{"detail": {"code": "dlp_blocked", "message": …}}`), so the client shows the reason.
+
+What the gateway does not see: the picture itself, which the client fetches from the address Higgsfield names, and a reference image, which the client uploads straight to the storage URL Higgsfield hands out. Both are on hosts of Higgsfield's choosing, and neither passes through the gateway.
 
 ### HTTPS on the listeners
 
@@ -142,8 +163,8 @@ Then use `https://` (and `wss://` for the LM Studio SDK) in the client settings 
 |---|---|
 | Overview | every backend: feed, models, hardware, rolling metrics, cost, charts |
 | LM Studio, Ollama | the same, for one local backend |
-| Cloud | Anthropic, Gemini and OpenAI together: feed, rolling metrics, spend per provider at list price and a cumulative spend chart |
-| Requests | the history with filters and search; a request's bodies, headers, timeline, findings and how it was routed |
+| Cloud | Anthropic, Gemini, OpenAI and Higgsfield together: feed, rolling metrics, spend per provider and a cumulative spend chart |
+| Requests | the history with filters and search; a request's bodies, headers, timeline, findings and how it was routed; for a Higgsfield generation, its job and how it ended |
 | Security | findings and alerts of the last 24 hours, the alert centre, every rule with its effective policy per backend, a test box, the cloud-egress counter |
 | Settings | runtime facts and paths (every listener and what it reaches, the CA fingerprint and certificate names with a download link), the `config.toml` editor (check, save and apply, reload), maintenance |
 
@@ -168,7 +189,7 @@ The status bar shows backend reachability and versions, the live-socket state, u
 | Section | Keys | Reload |
 |---|---|---|
 | `[dashboard]` | `listen`, `auth`, `tls` (`auto`, `on`, `off`), `token_file` | restart |
-| `[backends.lmstudio]`, `[backends.ollama]`, `[backends.anthropic]`, `[backends.gemini]`, `[backends.openai]` | `enabled`, `listen` (list; empty for a backend reached through the unified listener only, the cloud providers' default), `upstream` (`https://` off loopback for a cloud provider), `capture_bodies`, `record_passthrough`, `rewrite_include_usage`, `tls` (`off`, `on`, `auto`; HTTPS on this backend's listeners), `poll_interval_secs` (local only); LM Studio: `lms_bin`, `app_path` | restart |
+| `[backends.lmstudio]`, `[backends.ollama]`, `[backends.anthropic]`, `[backends.gemini]`, `[backends.openai]`, `[backends.higgsfield]` | `enabled`, `listen` (list; empty for a backend reached through the unified listener only, the cloud providers' default), `upstream` (`https://` off loopback for a cloud provider), `capture_bodies`, `record_passthrough`, `rewrite_include_usage`, `tls` (`off`, `on`, `auto`; HTTPS on this backend's listeners), `poll_interval_secs` (local only); LM Studio: `lms_bin`, `app_path`; Higgsfield: `rewrite_job_urls`, `estimate_cost` | restart |
 | `[unified]` | `enabled`, `listen` (list), `tls` (`off`, `on`, `auto`), `default_backend`, `aliases` (name → `provider/model` or model), `[[unified.routes]]` (`model_prefix`, `backend`) | `listen`, `enabled` and `tls` restart; the rest live |
 | `[tls]` | `sans` (DNS names or IP addresses added to the server certificate) | restart |
 | `[capture]` | `max_body_bytes`, `retention_days`, `passthrough_retention_hours`, `hardware_raw_retention_hours`, `max_buffered_request_bytes` | live |
@@ -182,11 +203,13 @@ The status bar shows backend reachability and versions, the live-socket state, u
 
 `rewrite_include_usage` adds `stream_options.include_usage` to streaming chat and completion requests (`/v1/chat/completions`, `/v1/completions` and LM Studio's `/api/v0/chat/completions`). LM Studio sends no token counts on a stream without it, and neither do Anthropic's and Gemini's OpenAI-compatible endpoints; Ollama sends them either way; so it is on for every backend. On the per-backend listeners it is the only change the gateway makes to a request. The unified listener also strips an explicit `/anthropic/`-style prefix from the path, rewrites `model` when an alias or a `provider/model` spelling resolved it, sends OpenAI-format requests for Gemini to `/v1beta/openai/…`, and removes `accept-encoding` from requests to cloud providers so their answers arrive uncompressed and can be parsed. Everything else is forwarded byte for byte.
 
+Responses reach the client exactly as the backend sent them, with one exception: in Higgsfield's answers the gateway moves `status_url` and `cancel_url` to its own address (`rewrite_job_urls`, on by default; see "Higgsfield" above). The new value replaces the old one where it stands, so every other byte of the answer is Higgsfield's. Turn it off when the gateway sits behind another proxy that changes the scheme or the host clients use. `estimate_cost` is the other Higgsfield switch: the one request per generation the gateway makes on its own, to learn the generation's cost.
+
 ## DLP
 
 Every inference request body is scanned before it is forwarded: JSON bodies leaf by leaf (a finding says `$.messages[3].content`), anything else as text. The reply text is scanned when the response ends. A finding records the rule, severity, location, a 32-character fingerprint and a masked preview (`AKIA…MPLE`); the plaintext is never stored, logged or shown. Stored copies replace each value with `[REDACTED:<rule>:<fingerprint>]`, so a redacted JSON body stays valid JSON.
 
-**Actions.** A request-side finding is `record` (kept in the Security tab), `alert` (also notified) or `block` (refused with 403 and a `x-gateway-blocked: dlp` header; the backend never sees it). Replies can be `record` or `alert`. The order of precedence is the rule's own default, `[dlp] default_action`, `[dlp.backends.<name>]`, `[dlp.rules.<id>]`, then the cloud override: a request routed to an Ollama cloud model or to Anthropic, Gemini or OpenAI takes the stricter of its action and `[dlp.cloud] request_action` (`block` by default; `pii_action` for personal data). Secret rules default to the global action; PII rules record (email, phone) or alert (payment card, IBAN, social security number). On a cloud provider every request with a body is scanned, not only the inference formats: Gemini's cached-content creation, Anthropic's token counting and uploads carry prompts too, and they are recorded with their bodies as `cloud_passthrough`.
+**Actions.** A request-side finding is `record` (kept in the Security tab), `alert` (also notified) or `block` (refused with 403 and a `x-gateway-blocked: dlp` header; the backend never sees it). Replies can be `record` or `alert`. The order of precedence is the rule's own default, `[dlp] default_action`, `[dlp.backends.<name>]`, `[dlp.rules.<id>]`, then the cloud override: a request routed to an Ollama cloud model or to Anthropic, Gemini, OpenAI or Higgsfield takes the stricter of its action and `[dlp.cloud] request_action` (`block` by default; `pii_action` for personal data). Secret rules default to the global action; PII rules record (email, phone) or alert (payment card, IBAN, social security number). On a cloud provider every request with a body is scanned, not only the inference formats: Gemini's cached-content creation, Anthropic's token counting, Higgsfield's estimates and uploads carry prompts too, and they are recorded with their bodies as `cloud_passthrough`. A reference image a Higgsfield client uploads, and the picture it downloads, go to hosts Higgsfield names and are not seen at all.
 
 **Rules.** The 38 built-in rules cover AWS, GitHub, GitLab, Slack, Stripe, Google, GCP service accounts, Anthropic, OpenAI, Hugging Face, npm, PyPI, Twilio, SendGrid, Mailgun, Azure storage, DigitalOcean and Telegram credentials, PEM and OpenSSH private keys, age keys, JWTs, generic `password =` style assignments with high entropy, database and basic-auth URLs with embedded passwords, bearer tokens, and the PII rules. Each has a positive and a negative test vector. Add your own with `[[dlp.custom_rules]]` (regex crate syntax, optional capture group, keywords and entropy gate); disable, re-severity or re-action a rule with `[dlp.rules.<id>]`; exempt values with `[[dlp.allowlist]]` by rule, regex, fingerprint, direction or backend. Local dummy keys such as `sk-lm-studio` or `ollama` are allowlisted out of the box.
 
@@ -215,7 +238,7 @@ Every dashboard endpoint is under `/api`, JSON, gated by the token cookie (or `?
 | `GET /api/status` | version, platform, session, listeners (with their TLS flag), backends, database, DLP summary, paths, the CA fingerprint and certificate names |
 | `GET /api/models?backend=` | the unified model list |
 | `GET /api/hardware/current`, `GET /api/hardware/series?from&to` | telemetry |
-| `GET /api/metrics/rolling`, `/series?metric=`, `/cost`, `/spend?from&to`, `/lifetime` | metrics; `backend=` or `group=local\|cloud` scopes them; `spend` is what each cloud provider charged at list price |
+| `GET /api/metrics/rolling`, `/series?metric=`, `/cost`, `/spend?from&to`, `/lifetime` | metrics; `backend=` or `group=local\|cloud` scopes them; `spend` is what each cloud provider charged at list price (Higgsfield: by its own estimates) |
 | `GET /api/requests?cursor&limit&backend&group&model&outcome&format&client&cloud&has_findings&from&to&q&include_passthrough` | history (`q` is full-text search) |
 | `GET /api/requests/inflight`, `GET /api/requests/{id}`, `GET /api/requests/{id}/body/{request\|response}`, `DELETE /api/requests/{id}/bodies` | one request |
 | `GET /api/findings?rule&severity&backend&direction&from&to&before&limit` | findings |
@@ -224,7 +247,7 @@ Every dashboard endpoint is under `/api`, JSON, gated by the token cookie (or `?
 | `GET /api/config`, `GET /api/config/file`, `POST /api/config/validate {text}`, `PUT /api/config {text}`, `POST /api/config/reload` | configuration |
 | `POST /api/session/reset`, `POST /api/retention/run`, `GET /api/sessions` | housekeeping |
 | `GET /api/tls/ca` | the CA certificate as a PEM download |
-| `GET /ws` | the event stream: `hello`, then every event (`request_started`, `request_completed`, `finding`, `alert`, `backend_snapshot`, `hardware`, `metrics`, `config_changed`, `shutdown`) |
+| `GET /ws` | the event stream: `hello`, then every event (`request_started`, `request_completed`, `request_updated`, `finding`, `alert`, `backend_snapshot`, `hardware`, `metrics`, `config_changed`, `shutdown`). `request_updated` carries a row that was already written and has changed (`change`: `job_status`, `job_finished` or `cost`); it replaces the row of the same id |
 
 ## Files
 
@@ -238,7 +261,7 @@ Every dashboard endpoint is under `/api`, JSON, gated by the token cookie (or `?
 | `known-secrets.toml` | exact values to watch for, mode 0600 |
 | `logs/local-ai-gateway.YYYY-MM-DD.log` | the daily log; `logs/service.*.log` under launchd |
 
-Request metadata and findings are kept indefinitely; bodies expire after `retention_days` (7), passthrough rows after 24 hours, raw hardware samples after 48 hours, acknowledged alerts after 90 days.
+Request metadata and findings are kept indefinitely; bodies expire after `retention_days` (7), passthrough rows after 24 hours, raw hardware samples after 48 hours, acknowledged alerts after 90 days. A Higgsfield generation that was not seen to finish stops being shown as pending after 24 hours and keeps the last status seen.
 
 ## Project structure
 
@@ -262,7 +285,10 @@ Request metadata and findings are kept indefinitely; bodies expire after `retent
 - Proxy listeners carry no authentication, like the backends behind them. Bind them to loopback unless other machines need them, and consider setting LM Studio's network interface to `127.0.0.1` so nothing bypasses the gateway.
 - Every response from a proxy listener carries `x-local-ai-gateway: <version>`, the gateway's own value whatever an upstream sent, so a client can verify it is talking to the gateway before routing provider traffic through it.
 - Provider keys are the clients' own. The gateway holds none, forwards a key only to the provider the request resolved to, refuses a request whose headers belong to another provider's API, and never follows a redirect from a cloud provider (the client gets the 3xx instead). A cloud provider's `upstream` must be `https://` unless it is on loopback.
-- No request or response body, header value or access token is ever written to the log. Bodies reach only the database, DLP-redacted; `authorization`, `x-api-key`, `x-goog-api-key`, `cookie` and `proxy-authorization` header values are redacted in stored copies, and credential query parameters (`key`, `api_key`, `token`, …) are redacted in the stored query and in logged URLs.
+- A Higgsfield key is bound to Higgsfield whichever way it is sent: `Authorization: Key …` or the `hf-api-key` / `hf-secret` pair addressed to another provider is refused. Higgsfield's model ids begin with a vendor's name, so a client that forgot the `/higgsfield` prefix and asked for `/openai/<model>` would otherwise hand its key to OpenAI.
+- For a Higgsfield generation the gateway makes one request of its own: the estimate of what the generation costs (`estimate_cost`). It goes to the same upstream as the submission, after the DLP scan has passed that body, with the client's key, which is used for that call and not kept. Nothing of it is logged but how it ended.
+- No request or response body, header value or access token is ever written to the log. Bodies reach only the database, DLP-redacted; `authorization`, `x-api-key`, `x-goog-api-key`, `hf-api-key`, `hf-secret`, `cookie` and `proxy-authorization` header values are redacted in stored copies, and credential query parameters (`key`, `api_key`, `token`, …) are redacted in the stored query and in logged URLs.
+- A Higgsfield answer names the address of the picture it made, and that address works for whoever has it until Higgsfield deletes the request (seven days by default). It is stored with the request's bodies and expires with them.
 - The database is not encrypted. It holds prompts; treat the data directory accordingly.
 - Blocking happens on the request side only. A secret in a model's reply is recorded and alerted, never cut from the stream.
 
@@ -282,15 +308,18 @@ Request metadata and findings are kept indefinitely; bodies expire after `retent
 - An error inside a 2xx stream is recorded as `failed` with the 200 status the client already received.
 - Open streams that outlive the five-second shutdown grace are cut without a record.
 - Reply text is scanned once at the end of the response, not incrementally.
-- Changing a backend's `capture_bodies`, `record_passthrough` or `rewrite_include_usage` needs a restart.
-- There is no OpenAI capture: the OpenAI shapes are tested on the LM Studio, Ollama, Anthropic and Gemini captures.
+- Changing a backend's `capture_bodies`, `record_passthrough`, `rewrite_include_usage`, `rewrite_job_urls` or `estimate_cost` needs a restart.
+- There is no OpenAI capture: the OpenAI shapes are tested on the LM Studio, Ollama, Anthropic and Gemini captures. There is no Higgsfield capture yet either: its shapes are tested on the answers its reference documents.
+- A Higgsfield generation is followed only through the status reads that pass by the gateway. A client that takes the result by webhook, reads the status from Higgsfield directly, or stops before the end leaves the row at the last status seen, with its estimate as its cost; after a day the row is no longer shown as pending. The Python SDK's by-id helpers (`status(request_id)`, `result(request_id)`, `cancel(request_id)`) are such a case: they call `api.higgsfield.ai` whatever base URL the client was given.
+- Higgsfield's cost is an estimate asked once, when the generation is accepted; the gateway never sees a bill. The row has no cost when the estimate could not be had or `estimate_cost` is off. The failed filter of the Requests tab does not find a generation that Higgsfield accepted and then failed: the exchange that submitted it completed, and how the generation ended is the row's stop reason.
+- A Higgsfield cancel sent with a body is scanned like any body bound for a provider, and is not read as the generation's end. Higgsfield's older `/v1` API (job sets, the agent calls) is forwarded, scanned and recorded, but its generations are not followed.
 - Spend is flat list price per token. Gemini's image models bill images as output tokens at a rate of their own, and `pricing.toml` carries that rate for them, so an image answer is priced right and any text or thinking tokens from those models are overpriced. Gemini 3.5 Flash and 3.7 Flash have no row because Google's pricing page does not list them; add one under `[pricing.providers.google.models]` when you know the rate. Gemini 4 Argon is listed at its price until 30 November 2026; Google doubles it from 1 December 2026.
 - A Gemini stream requested without `alt=sse` is a JSON array; it is parsed once it is complete, so its figures arrive at the end.
 - The cloud providers are not polled: no reachability, version or model list for them in the dashboard, and the merged `GET /v1/models` answer lists only the local servers' models and your aliases. That answer is gateway-generated and not recorded.
-- A model-less request with a body and no provider header goes to `default_backend`; use a prefix to force the target.
+- A model-less request with a body and no provider header goes to `default_backend`; use a prefix to force the target. A Higgsfield request sent without the `/higgsfield` prefix is such a request.
 - Real spend uses flat list prices: cache discounts and long-context tiers are not applied, so it is an upper bound (a lower one for Claude Haiku 5.5 and Gemini 3.1 Pro past their prompt-size thresholds). Ollama `:cloud` models have no price.
 - WebSocket APIs of the cloud providers (Gemini Live, OpenAI Realtime) are refused on every listener.
-- The database is schema v2 since the cloud providers arrived; an older gateway build cannot read rows that name them.
+- The database is schema v3: v2 came with the cloud providers and v3 with Higgsfield's jobs. An older gateway build cannot read rows that name a backend or a format it does not know.
 - The server certificate is issued at start and valid 820 days; a gateway that runs longer than that without a restart serves an expired certificate until it is restarted. Changing `tls` or `[tls] sans` needs a restart for the same reason.
 - A build from before the CA replaces the dashboard's old self-signed certificate on its first start. A browser that trusted that one certificate asks again; trust the CA instead.
 

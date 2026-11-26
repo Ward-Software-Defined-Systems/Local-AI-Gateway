@@ -26,7 +26,7 @@ runtime:
 | signal task | SIGINT/SIGTERM stop; SIGHUP reloads `config.toml` and the known-secrets file through `Hot` |
 | proxy listeners | one axum server per configured address, over plain HTTP or (with `tls`) HTTPS through axum-server's rustls acceptor: a fixed listener forwards to one backend, the unified listener picks the backend per request (`gateway-proxy`) |
 | store writer | the only writing SQLite connection; batches commands into transactions (`gateway-core::store`) |
-| retention | deletes bodies, passthrough rows and raw hardware samples past their windows, every 10 minutes; reads the policy from `Hot` each run |
+| retention | deletes bodies, passthrough rows and raw hardware samples past their windows, and stops waiting for jobs not seen to finish within a day, every 10 minutes; reads the policy from `Hot` each run |
 | backend pollers | LM Studio and Ollama model lists and reachability, every 2 s (`gateway-backends`); the cloud providers are not polled because the gateway holds no keys |
 | hardware sampler | sysinfo plus ioreg or nvidia-smi, every 2 s (`gateway-hardware`) |
 | metrics loop | rolling windows from completed requests, republished every 2 s, one log line per feed row |
@@ -52,7 +52,7 @@ Errors leave everything as it was.
 | Crate | Role |
 |---|---|
 | `gateway-core` | shared types, `config.toml` schema and validation, paths, event bus, aggregation, pricing, the routing table (`routing`), the certificate authority (`tls`), store |
-| `gateway-proxy` | listeners (fixed and unified, plain or TLS, every response stamped `x-local-ai-gateway`), classifier (`router`), resolver (`route`), request/response pipelines, parsers, upgrade tunnel, capture, the `RequestScanner` hook |
+| `gateway-proxy` | listeners (fixed and unified, plain or TLS, every response stamped `x-local-ai-gateway`), classifier (`router`), resolver (`route`), request/response pipelines, parsers, upgrade tunnel, capture, the `RequestScanner` hook, and what is Higgsfield's own (`higgsfield`: endpoint paths, the status and cancel exchange, the job-URL rewrite, the cost probe) |
 | `gateway-dlp` | rules, known-secret matcher, engine (JSON walk, raw scan, allowlist, fingerprints, previews), redaction, policy |
 | `gateway-backends` | LM Studio and Ollama clients and pollers |
 | `gateway-hardware` | sysinfo, ioreg, nvidia-smi, powermetrics |
@@ -76,8 +76,8 @@ request. The choice is made as early as the request allows:
 2. For an undecided request with a body (`inference`): the body is read first and the model decides, in
    this order: a configured alias (its target replaces `model` in the forwarded body), the live LM Studio
    and Ollama model lists (exact id, then Ollama's canonical spelling; this comes before the `provider/`
-   reading because LM Studio ids are `publisher/model`), a `provider/model` spelling using one of the five
-   backend ids (the prefix is stripped from `model`), the configured `[[unified.routes]]` prefixes (longest
+   reading because LM Studio ids are `publisher/model`), a `provider/model` spelling using a backend id
+   that takes model routes (the prefix is stripped from `model`), the configured `[[unified.routes]]` prefixes (longest
    wins), the built-in patterns (`claude-*` Anthropic; `gemini-*` Gemini; `gpt-*`, `chatgpt-*`, `o1`/`o3`/`o4`,
    `text-embedding-3*` OpenAI; an Ollama `:cloud` tag Ollama), then a provider header, then the default.
 3. For an undecided request without a body: a provider header (`anthropic-version` or `x-api-key` →
@@ -92,21 +92,88 @@ Every record carries `routed_by` (`listener`, `prefix`, `path`, `alias`, `model_
 credential guard, the merged list) and `gateway-core/src/routing.rs` (the configured table, which
 `Config::validate` checks with the same code and `Hot` reloads live).
 
+Higgsfield is the one backend nothing is routed to by model (`Backend::takes_model_routes`): its requests
+name the model in the path and carry no `model`. It is decided in step 1 or not at all, by the `/higgsfield`
+prefix or on a listener of its own; `Config::validate` refuses it as `default_backend`, as a
+`[[unified.routes]]` backend and as an alias target, and the resolver does not read `higgsfield/x` as a
+provider spelling. It has no path family and no header hint either: its paths are arbitrary endpoint ids,
+and `Authorization: Key …` is not a header only its clients send. That it is always decided before the
+body is read is why `classify` running once, in `RequestMeta::new`, is enough for its own format.
+
 Once the target is a cloud provider: a format it does not serve is refused with 400 `format_not_served`
 (Anthropic takes Messages and OpenAI chat; Gemini its own formats plus OpenAI chat and embeddings, which
-are sent to `/v1beta/openai/…`; OpenAI the OpenAI family); a request carrying another provider's header
+are sent to `/v1beta/openai/…`; OpenAI the OpenAI family; Higgsfield its own generation format and none of
+the language model ones); a request carrying another provider's header
 (`x-goog-api-key` to Anthropic, `anthropic-version` to Gemini, …) is refused with 400 `credential_mismatch`
-so a key never reaches the wrong host; any request with a body outside the inference formats becomes
+so a key never reaches the wrong host, and so is a Higgsfield credential in either form (`hf-api-key` /
+`hf-secret`, or an `Authorization` of scheme `Key`) addressed to another provider, because a Higgsfield
+model id begins with a vendor's name and `/openai/<model>` without the prefix is OpenAI's route; any
+request with a body outside the inference formats becomes
 `cloud_passthrough` (buffered, scanned, forwarded, both bodies stored redacted, kept past the passthrough
 retention, not a feed row); `accept-encoding` is removed so the answer can be parsed; a WebSocket upgrade is
 refused with 400 because the tunnel cannot scan what it copies; and the request goes out through the second
 HTTP client, which refuses to follow redirects (reqwest would carry `x-api-key` and `x-goog-api-key` to the
 new host), so a 3xx is passed to the client and recorded as a failure. A completed request to a provider gets
 `actual_cost_usd` from `pricing.toml` by the model id (`PricingTable::price_for_model`: lower-case, `.`→`-`,
-longest key at a `-`/`:`/`@`/end boundary) and no hypothetical columns. Local targets accept every format
+longest key at a `-`/`:`/`@`/end boundary) and no hypothetical columns; a Higgsfield generation has no
+tokens and gets its cost from Higgsfield's own estimate (next section). Local targets accept every format
 and header, as before. A backend the listener does not reach (disabled) is refused with 503
 `backend_disabled`. Gateway errors to a provider's clients outside the inference formats take that
 provider's own error shape.
+
+## Higgsfield: requests that answer later
+
+Higgsfield's generation API (`gateway-proxy/src/higgsfield.rs`, `parsers/higgsfield.rs`) breaks three
+assumptions the rest of the pipeline makes: the model is the path, the answer to a request is not its
+result, and there are no tokens to price.
+
+**Classification.** `POST /{endpoint id}` is `higgsfield_generate` when the path has two or more segments
+and does not begin with one of the API's own names (`requests`, `files`, `estimate`, `models`, `v1`). The
+API publishes no list of endpoints, so the shape of the path is all there is. `request_fields_for` takes
+the model from the path. Its other calls with a body (upload slots, estimates, the older `/v1` API) are
+`cloud_passthrough`.
+
+**The receipt.** A submission is answered at once with `{"status": "queued", "request_id", "status_url",
+"cancel_url"}`. The parser keeps the status as the stop reason and the request id as the record's
+`job_id`, with `job_pending` set while the status is not a terminal one (`completed`, `failed`, `nsfw`,
+`canceled`).
+
+**Following the job.** `handle` sends a body-less `GET /requests/{id}/status` or `POST
+/requests/{id}/cancel` to `higgsfield::job_exchange`, which forwards it, reads the small answer (up to
+256 KiB; a longer or compressed one is relayed unread) and applies what it says to the row that submitted
+the job, through the store's `update_job`: a status that is not terminal replaces the stop reason; a
+terminal one, or an accepted cancel, also clears `job_pending`, makes the job's end the row's (`ended_at`,
+`total_ms` from the submission to the moment the end was seen), keeps Higgsfield's `error` for a failure,
+sets the cost to zero when the job is not charged, and replaces the stored response body with the final
+answer. The exchange itself is recorded as the passthrough row it always was, now with `job_id`. Nothing is
+held in memory between a submission and its status reads: the update finds its row by `(backend, job_id)`
+among the pending ones, so it applies once however often a finished status is read again, a status about
+a job this gateway did not see submitted changes nothing, and a restart in between loses nothing. It
+relies on one ordering: a client cannot read a status before it has the receipt, `drive` holds the
+client's body open until the record has been handed to the store, and the store applies its commands in
+the order they were sent.
+
+**The job URLs.** The receipt and every status name `status_url` and `cancel_url` on Higgsfield's origin.
+With `rewrite_job_urls` the answer is read whole and those two top-level fields, when they are under the
+configured upstream, are moved to `RequestMeta.client_base`: the listener's scheme, the authority the
+request named (the request target's under HTTP/2, else `Host`, taken only when it is a plain `host[:port]`)
+and the prefix as the client spelled it. The new value replaces the old one in the text, so every other
+byte is the upstream's; the object is re-serialised only when the value is not there verbatim. The parser
+and the capture run on the rewritten bytes (`drive` takes them as a one-chunk stream), so the stored body
+is what the client received.
+
+**Cost.** `inference` builds a `CostProbe` for an accepted submission (`estimate_cost`): `POST
+{upstream}/estimate/{endpoint id}` with the submission's body and the client's credential headers, and
+nothing else of the request. `Finisher::finish` spawns it after the record is with the store, and only
+when the answer named a job that has not already ended without a result. Its `{"usd"}` reaches the row
+through `set_request_cost` and the dashboard as `request_updated`. The estimate and the job's end arrive
+in no fixed order, and the two store commands commute: a cost is set only on a row that has none, a job
+that is not charged is set to zero, and of several rows naming the same job (a submission repeated under
+one `Idempotency-Key`) the second to be priced takes zero.
+
+**Events.** A changed row is published as `request_updated` with what changed (`job_status`,
+`job_finished`, `cost`). The dashboard replaces the row in place; the metrics loop does not ingest it
+again and logs a feed line for a finished job; the alert dispatcher ignores it.
 
 ## DLP engine
 
@@ -183,11 +250,21 @@ fingerprint in the Settings tab. Clients trust the CA; the leaf is not meant to 
 
 ## Invariants
 
-- The proxy never changes the bytes a client receives. The request changes it makes are enumerated: the
+- The proxy never changes the bytes a client receives, with one enumerated exception: in a Higgsfield
+  answer, the `status_url` and `cancel_url` fields are moved to the address the client used
+  (`rewrite_job_urls`), and nothing else in the answer is touched. The request changes it makes are
+  enumerated too: the
   OpenAI `stream_options.include_usage` rewrite on streaming requests (every listener); and on the unified
   listener only, the explicit `/anthropic/`-style prefix stripped from the path, `model` rewritten when an
   alias or a `provider/model` spelling resolved it, `/v1/…` → `/v1beta/openai/…` for OpenAI-format requests
   to Gemini, and `accept-encoding` removed from requests to cloud providers.
+- The gateway originates no request to a provider, with one enumerated exception: the estimate of what an
+  accepted Higgsfield generation costs (`estimate_cost`), sent to the upstream the submission went to, with
+  the body the DLP scan passed and the client's credential, which is dropped with the call.
+- A record is written once, when its request ends. The one change made to a written record is to the row of
+  a request that submitted a job: `update_job` and `set_request_cost` touch its `stop_reason`,
+  `job_pending`, `ended_at`, `total_ms`, `timings_estimated`, `error_summary`, `actual_cost_usd` and its
+  stored response body, and nothing else. The hourly rollup is not revisited.
 - Every response from a proxy listener carries `x-local-ai-gateway: <version>`, set by a response layer in
   `listener::serve` after the handler, so it covers proxied streams (the head only; the body bytes stand),
   gateway-generated answers and refusals, and the 101 of a tunnel; a header of that name from an upstream
@@ -196,8 +273,11 @@ fingerprint in the Settings tab. Clients trust the CA; the leaf is not meant to 
   to; a request whose headers belong to another provider is refused; a cloud provider's redirect is never
   followed.
 - No request or response body, header value or access token is ever written to the log. Bodies reach
-  only the SQLite capture store, DLP-redacted. `x-goog-api-key` joins the redacted headers; credential
-  query parameters are redacted in the stored query and in logged URLs.
+  only the SQLite capture store, DLP-redacted. `x-goog-api-key`, `hf-api-key` and `hf-secret` join the
+  redacted headers; credential query parameters are redacted in the stored query and in logged URLs. An
+  error summary is a line of the backend's own message and is logged, so it never takes a value that can
+  echo the request: of Higgsfield's `detail` it keeps the `msg` and field of a validation item, never the
+  item's `input`.
 - A finding never carries the matched value: fingerprint and masked preview only. Nothing typed into the
   test box is stored or logged.
 - Unknown `config.toml` keys are errors. Validation errors stop startup and refuse a reload; warnings are logged.
@@ -268,6 +348,13 @@ is opaque, a `thought_summary` delta comes only when asked and from a model that
 Lite at `low` sent the signature alone), an image answer's `thought` step has no content and its image
 part is `data` plus `mime_type`, and a refusal is `{"error":{"message","code"}}` with a string code.
 
+There is no Higgsfield capture yet. Its shapes (the receipt, the status in each state, the three forms of
+`detail`, the estimate) are written into the tests from its reference, `https://docs.higgsfield.ai/docs/`
+as read on 2026-11-26, and the end-to-end tests run against a mock that speaks them
+(`gateway-proxy/src/tests/higgsfield.rs`). What the reference does not say, and a capture has to settle:
+whether the estimate follows `batch_size` and the resolution, how it is limited, what a status read of a
+deleted request answers, and whether the presigned upload URL trips a DLP rule on the response scan.
+
 ## Known gaps
 
 - A rejected record from LM Studio 0.4.25 has no `input_tokens`, and its `context_length` is a lookup in the
@@ -278,8 +365,9 @@ part is `data` plus `mime_type`, and a refusal is `{"error":{"message","code"}}`
 - Open streams that outlive the shutdown grace are cut without a `client_aborted` record.
 - Response-side DLP is a single scan of the reassembled text at the end; findings mid-stream and stopping a
   stream on a finding are not implemented.
-- `backends.<name>.capture_bodies`, `record_passthrough` and `rewrite_include_usage` live in the listener
-  and need a restart; the Settings tab reports them under `backends.<name>`.
+- `backends.<name>.capture_bodies`, `record_passthrough`, `rewrite_include_usage`, `rewrite_job_urls` and
+  `estimate_cost` live in the listener and need a restart; the Settings tab reports them under
+  `backends.<name>`.
 - The `cloud_egress` alert kind exists but is unused; cloud requests are counted (status, Security tab) rather
   than alerted per request.
 - The Requests inspector shows the raw captured stream; reply text is reassembled client-side from the
@@ -294,8 +382,27 @@ part is `data` plus `mime_type`, and a refusal is `{"error":{"message","code"}}`
 - A Gemini stream without `alt=sse` is parsed once the array is complete, so its figures arrive at the end.
 - WebSocket upgrades to cloud providers are refused on every listener (Gemini Live, OpenAI Realtime).
 - Real spend is flat list price: cache discounts and tiers are not applied, Ollama `:cloud` has no price.
-- Schema v2 rows name the cloud providers; an older build fails whole page queries on them (`rows.rs`
-  parses `backend` strictly), so the database file must not be shared with or downgraded to one.
+- Schema v2 rows name the cloud providers and v3 adds the job columns and Higgsfield's rows; an older
+  build fails whole page queries on a backend or a format it does not know (`rows.rs` parses both
+  strictly), so the database file must not be shared with or downgraded to one.
+- A Higgsfield job is followed only through the status reads that pass by. A client that takes a webhook,
+  polls Higgsfield directly (the Python SDK's by-id helpers do, whatever base URL it was given) or stops
+  early leaves the row at the last status seen with its estimate as its cost, and retention clears
+  `job_pending` after a day. The gateway cannot ask on its own: it holds no key once the request is over.
+- A Higgsfield job that failed after it was accepted keeps `outcome = completed` (the exchange that
+  submitted it completed) and says how it ended in `stop_reason`, so the outcome filter does not find it.
+  The hourly rollup and the rolling windows counted the submission when it was written and are not
+  revisited when the job ends.
+- A Higgsfield generation is recognised by the shape of its path. A new call of the API with two segments
+  under a name the reserved list does not know would be recorded as a generation whose answer named no job;
+  the list is `higgsfield::RESERVED`. A cancel that carries a body is scanned as cloud passthrough and
+  does not end the row. The older `/v1` job-set API is forwarded and scanned, not followed.
+- The cost of a Higgsfield generation is one estimate, asked when it is accepted. A failed estimate is not
+  retried and leaves the row unpriced. The estimate request is not recorded as a row.
+- The job-URL rewrite takes the scheme from the listener and the host from the request. Behind another
+  proxy that terminates TLS or changes the host it would hand back the wrong address; `rewrite_job_urls =
+  false` is the remedy. The HTTP/2 form of the client address (the request target's authority) is
+  unit-tested only: the test client speaks HTTP/1.
 - The server certificate is valid 820 days from the start that issued it and is not renewed while the
   process runs; `tls` and `[tls] sans` changes need a restart for the same reason, although axum-server
   could reload the certificate live. Listeners stay unauthenticated under TLS; there are no client
