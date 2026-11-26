@@ -29,12 +29,12 @@ struct Call {
 /// A stand-in for `api.higgsfield.ai`. A submission is answered `queued` with a status and a cancel URL of
 /// the mock's own origin, as Higgsfield names its own; a status read takes the next word of `statuses`
 /// (the last one repeats, `completed` when none was given); a cancel answers 202; an estimate a price.
-/// `refusal`, when set, is what the next submission is answered with instead.
+/// `scripted`, when set, is what the next submission is answered with instead.
 #[derive(Clone, Default)]
 struct Higgsfield {
     calls: Arc<Mutex<Vec<Call>>>,
     statuses: Arc<Mutex<VecDeque<&'static str>>>,
-    refusal: Arc<Mutex<Option<(StatusCode, Value)>>>,
+    scripted: Arc<Mutex<Option<(StatusCode, Value)>>>,
 }
 
 impl Higgsfield {
@@ -87,7 +87,7 @@ impl Higgsfield {
                     "upload_headers": {"Content-Type": "image/png"},
                 }),
             ),
-            ("POST", [_, _, ..]) => match self.refusal.lock().unwrap().take() {
+            ("POST", [_, _, ..]) => match self.scripted.lock().unwrap().take() {
                 Some((status, body)) => answer(status, body),
                 None => answer(StatusCode::OK, status_body(&origin, JOB, "queued")),
             },
@@ -95,8 +95,8 @@ impl Higgsfield {
         }
     }
 
-    fn refuse_next(&self, status: StatusCode, body: Value) {
-        *self.refusal.lock().unwrap() = Some((status, body));
+    fn answer_next(&self, status: StatusCode, body: Value) {
+        *self.scripted.lock().unwrap() = Some((status, body));
     }
 
     fn next_status(&self) -> &'static str {
@@ -150,6 +150,8 @@ fn status_body(origin: &str, id: &str, status: &str) -> Value {
 struct Fixture {
     proxy: TestProxy,
     higgsfield: Higgsfield,
+    /// The mock's own origin, which is what it names its job URLs on.
+    origin: String,
     lmstudio: SeenLog,
     openai: SeenLog,
     client: reqwest::Client,
@@ -157,21 +159,40 @@ struct Fixture {
 
 async fn unified(opts: Options) -> Fixture {
     let higgsfield = Higgsfield::default();
+    let origin = spawn_upstream(higgsfield.router()).await;
     let (lms_router, lmstudio) = recording_mock("lmstudio");
     let (openai_router, openai) = recording_mock("openai");
     let targets = BTreeMap::from([
-        (
-            Backend::Higgsfield,
-            spawn_upstream(higgsfield.router()).await,
-        ),
+        (Backend::Higgsfield, origin.clone()),
         (Backend::LmStudio, spawn_upstream(lms_router).await),
         (Backend::OpenAi, spawn_upstream(openai_router).await),
     ]);
     Fixture {
         proxy: start_unified(targets, RoutingTable::default(), opts),
         higgsfield,
+        origin,
         lmstudio,
         openai,
+        client: reqwest::Client::new(),
+    }
+}
+
+/// A listener of Higgsfield's own (`[backends.higgsfield] listen`): no prefix, nothing else behind it.
+async fn own_listener(opts: Options) -> Fixture {
+    let higgsfield = Higgsfield::default();
+    let origin = spawn_upstream(higgsfield.router()).await;
+    Fixture {
+        proxy: start_proxy(
+            origin.clone(),
+            Options {
+                backend: Backend::Higgsfield,
+                ..opts
+            },
+        ),
+        higgsfield,
+        origin,
+        lmstudio: SeenLog::default(),
+        openai: SeenLog::default(),
         client: reqwest::Client::new(),
     }
 }
@@ -333,7 +354,7 @@ async fn a_refused_generation_is_recorded_with_higgsfields_message() {
         "input": "8k",
     }]});
     fx.higgsfield
-        .refuse_next(StatusCode::UNPROCESSABLE_ENTITY, refusal.clone());
+        .answer_next(StatusCode::UNPROCESSABLE_ENTITY, refusal.clone());
     let resp = fx
         .post(
             "/higgsfield/z-image/turbo",
@@ -361,7 +382,7 @@ async fn a_refused_generation_is_recorded_with_higgsfields_message() {
     assert_eq!(record.job_id, None, "a refused submission is no job");
     assert!(!record.job_pending);
 
-    fx.higgsfield.refuse_next(
+    fx.higgsfield.answer_next(
         StatusCode::UNAUTHORIZED,
         json!({"detail": "Invalid credentials"}),
     );
@@ -551,4 +572,208 @@ async fn without_the_prefix_nothing_is_routed_to_higgsfield() {
     let record = next_record(&mut fx.proxy.events).await;
     assert_eq!(record.backend, Backend::Higgsfield);
     assert!(fx.higgsfield.calls().is_empty(), "nothing was sent");
+}
+
+/// Higgsfield names a request's status and cancel URLs on its own origin, and a client that follows them
+/// would leave the gateway. They come back under the address the client used, prefix included, and
+/// nothing else in the answer differs; following one reaches Higgsfield through the gateway.
+#[tokio::test]
+async fn the_job_urls_come_back_under_the_address_the_client_used() {
+    let mut fx = unified(Options::default()).await;
+    let resp = fx
+        .post("/higgsfield/z-image/turbo", r#"{"prompt":"a lighthouse"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let text = resp.text().await.unwrap();
+    let here = format!("{}/higgsfield", fx.proxy.url);
+    assert_eq!(
+        text,
+        status_body(&here, JOB, "queued").to_string(),
+        "the two URLs moved, every other byte is Higgsfield's"
+    );
+    assert!(!text.contains(&fx.origin), "{text}");
+    let record = next_record(&mut fx.proxy.events).await;
+    assert_eq!(
+        record.response_bytes,
+        text.len() as u64,
+        "what the client received is what is counted"
+    );
+
+    // The client follows the status URL it was given.
+    let receipt: Value = serde_json::from_str(&text).unwrap();
+    let status_url = receipt["status_url"].as_str().unwrap();
+    assert_eq!(status_url, format!("{here}/requests/{JOB}/status"));
+    let resp = fx
+        .client
+        .get(status_url)
+        .header(header::AUTHORIZATION, KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(fx.higgsfield.last().path, format!("/requests/{JOB}/status"));
+    let _ = next_record(&mut fx.proxy.events).await;
+
+    // The prefix is handed back as the client spelled it.
+    let resp = fx
+        .post("/Higgsfield/z-image/turbo", r#"{"prompt":"a lighthouse"}"#)
+        .send()
+        .await
+        .unwrap();
+    let receipt: Value = resp.json().await.unwrap();
+    assert_eq!(
+        receipt["cancel_url"],
+        format!("{}/Higgsfield/requests/{JOB}/cancel", fx.proxy.url)
+    );
+}
+
+/// On a listener of its own the address has no prefix.
+#[tokio::test]
+async fn a_listener_of_higgsfields_own_hands_back_urls_without_a_prefix() {
+    let mut fx = own_listener(Options::default()).await;
+    let resp = fx
+        .post(
+            "/xai/grok-imagine-image-2.0",
+            r#"{"prompt":"a lighthouse"}"#,
+        )
+        .send()
+        .await
+        .unwrap();
+    let receipt: Value = resp.json().await.unwrap();
+    assert_eq!(
+        receipt["status_url"],
+        format!("{}/requests/{JOB}/status", fx.proxy.url)
+    );
+    assert_eq!(
+        receipt["cancel_url"],
+        format!("{}/requests/{JOB}/cancel", fx.proxy.url)
+    );
+    assert_eq!(fx.higgsfield.last().path, "/xai/grok-imagine-image-2.0");
+    let record = next_record(&mut fx.proxy.events).await;
+    assert_eq!(record.routed_by.as_deref(), Some("listener"));
+    assert_eq!(record.api_format, ApiFormat::HiggsfieldGenerate);
+    assert_eq!(
+        record.model_requested.as_deref(),
+        Some("xai/grok-imagine-image-2.0")
+    );
+    assert_eq!(record.job_id.as_deref(), Some(JOB));
+}
+
+/// `rewrite_job_urls = false`: the answer is Higgsfield's, byte for byte.
+#[tokio::test]
+async fn with_the_rewrite_off_the_answer_is_higgsfields_byte_for_byte() {
+    let mut fx = unified(Options {
+        rewrite_job_urls: false,
+        ..Default::default()
+    })
+    .await;
+    let resp = fx
+        .post("/higgsfield/z-image/turbo", r#"{"prompt":"a lighthouse"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.text().await.unwrap(),
+        status_body(&fx.origin, JOB, "queued").to_string()
+    );
+    let record = next_record(&mut fx.proxy.events).await;
+    assert_eq!(
+        record.job_id.as_deref(),
+        Some(JOB),
+        "the job is recorded all the same"
+    );
+}
+
+/// An answer too long to be a receipt is not read: it reaches the client as it was sent, URLs included.
+/// An answer that names its URLs on another origin is left alone too.
+#[tokio::test]
+async fn an_answer_that_is_not_a_receipt_is_relayed_untouched() {
+    let mut fx = unified(Options::default()).await;
+    let long = json!({
+        "status": "queued",
+        "request_id": JOB,
+        "status_url": format!("{}/requests/{JOB}/status", fx.origin),
+        "pad": "x".repeat(crate::higgsfield::ANSWER_CAP),
+    });
+    fx.higgsfield.answer_next(StatusCode::OK, long.clone());
+    let resp = fx
+        .post("/higgsfield/z-image/turbo", r#"{"prompt":"x"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let text = resp.text().await.unwrap();
+    assert_eq!(text, long.to_string());
+    let record = next_record(&mut fx.proxy.events).await;
+    assert_eq!(record.response_bytes, text.len() as u64);
+    assert_eq!(record.job_id, None, "an answer past the cap is not read");
+
+    let elsewhere = json!({
+        "status": "queued",
+        "request_id": JOB,
+        "status_url": format!("https://queue.example.com/requests/{JOB}/status"),
+    });
+    fx.higgsfield.answer_next(StatusCode::OK, elsewhere.clone());
+    let resp = fx
+        .post("/higgsfield/z-image/turbo", r#"{"prompt":"x"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.text().await.unwrap(), elsewhere.to_string());
+    let record = next_record(&mut fx.proxy.events).await;
+    assert_eq!(record.job_id.as_deref(), Some(JOB));
+}
+
+/// The inspector keeps what the client received: the answer with the moved URLs.
+#[tokio::test]
+async fn the_stored_answer_is_the_one_the_client_received() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = gateway_core::store::open(&dir.path().join("t.db"))
+        .await
+        .unwrap();
+    let session_id = store.writer.start_session("test").await.unwrap();
+    let mut fx = unified(Options {
+        store: Some(store.writer.clone()),
+        session_id,
+        ..Default::default()
+    })
+    .await;
+    let resp = fx
+        .post("/higgsfield/z-image/turbo", r#"{"prompt":"a lighthouse"}"#)
+        .send()
+        .await
+        .unwrap();
+    let text = resp.text().await.unwrap();
+    let record = next_record(&mut fx.proxy.events).await;
+    store.writer.checkpoint().await.unwrap();
+    let id = record.id;
+    let stored = store
+        .reads
+        .run(move |c| gateway_core::store::read::get_body(c, id, Direction::Response))
+        .await
+        .unwrap()
+        .expect("the answer is stored");
+    assert_eq!(stored.text, text);
+    assert!(
+        stored
+            .text
+            .contains(&format!("{}/higgsfield/requests/", fx.proxy.url))
+    );
+    let request = store
+        .reads
+        .run(move |c| gateway_core::store::read::get_body(c, id, Direction::Request))
+        .await
+        .unwrap()
+        .expect("the prompt is stored");
+    assert_eq!(request.text, r#"{"prompt":"a lighthouse"}"#);
+    let detail = store
+        .reads
+        .run(move |c| gateway_core::store::read::get_request(c, id))
+        .await
+        .unwrap()
+        .expect("stored");
+    assert_eq!(detail.record.job_id.as_deref(), Some(JOB));
+    assert!(detail.record.job_pending);
 }

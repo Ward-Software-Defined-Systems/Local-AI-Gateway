@@ -47,6 +47,8 @@ pub struct TargetFlags {
     pub capture_bodies: bool,
     pub record_passthrough: bool,
     pub rewrite_include_usage: bool,
+    /// Higgsfield: move the job URLs its answers name to the address the client used.
+    pub rewrite_job_urls: bool,
 }
 
 /// One backend as a listener reaches it.
@@ -67,6 +69,7 @@ impl BackendUpstream {
                 capture_bodies: cfg.capture_bodies,
                 record_passthrough: cfg.record_passthrough,
                 rewrite_include_usage: cfg.rewrite_include_usage,
+                rewrite_job_urls: cfg.rewrite_job_urls,
             },
         }
     }

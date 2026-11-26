@@ -180,6 +180,7 @@ struct BackendPatch {
     capture_bodies: Option<bool>,
     record_passthrough: Option<bool>,
     rewrite_include_usage: Option<bool>,
+    rewrite_job_urls: Option<bool>,
     tls: Option<TlsMode>,
     poll_interval_secs: Option<u64>,
     lms_bin: Option<PathBuf>,
@@ -214,6 +215,10 @@ pub struct BackendConfig {
     /// Add `stream_options.include_usage` to streaming OpenAI-format requests so the final frame carries
     /// token counts. Anthropic's and Gemini's compat endpoints send none without it either.
     pub rewrite_include_usage: bool,
+    /// Higgsfield only: in its answers, move the `status_url` and `cancel_url` it names from its own
+    /// origin to the address the client used, so a client that follows them keeps asking the gateway.
+    /// It is the one change the gateway makes to a response body.
+    pub rewrite_job_urls: bool,
     /// HTTPS on this backend's own listeners; `off` by default (see `TlsMode`).
     pub tls: TlsMode,
     /// Local backends only: seconds between model-list polls. Cloud providers are not polled.
@@ -249,6 +254,7 @@ impl BackendConfig {
             capture_bodies: true,
             record_passthrough: true,
             rewrite_include_usage,
+            rewrite_job_urls: backend == Backend::Higgsfield,
             tls: TlsMode::Off,
             poll_interval_secs: 2,
             lms_bin: None,
@@ -274,6 +280,9 @@ impl BackendConfig {
         }
         if let Some(v) = patch.rewrite_include_usage {
             self.rewrite_include_usage = v;
+        }
+        if let Some(v) = patch.rewrite_job_urls {
+            self.rewrite_job_urls = v;
         }
         if let Some(v) = patch.tls {
             self.tls = v;
@@ -699,6 +708,11 @@ impl Config {
             if backend != Backend::LmStudio && (cfg.lms_bin.is_some() || cfg.app_path.is_some()) {
                 issues.push(Issue::warning(format!(
                     "{key}.lms_bin and {key}.app_path only apply to LM Studio and are ignored"
+                )));
+            }
+            if backend != Backend::Higgsfield && cfg.rewrite_job_urls {
+                issues.push(Issue::warning(format!(
+                    "{key}.rewrite_job_urls only applies to Higgsfield and is ignored"
                 )));
             }
             if !cfg.enabled {
@@ -1232,6 +1246,31 @@ mod tests {
             cfg.validate()
                 .iter()
                 .any(|i| i.message.contains("only apply to LM Studio"))
+        );
+    }
+
+    /// Higgsfield's own switch: on for it by default, off and ignored (with a warning) elsewhere.
+    #[test]
+    fn the_job_url_rewrite_is_higgsfields_alone() {
+        let cfg = Config::default();
+        for (backend, b) in cfg.backends.iter() {
+            assert_eq!(
+                b.rewrite_job_urls,
+                backend == Backend::Higgsfield,
+                "{backend}"
+            );
+        }
+        let cfg = Config::parse("[backends.higgsfield]\nrewrite_job_urls = false\n").unwrap();
+        assert!(!cfg.backends.higgsfield.rewrite_job_urls);
+        assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
+        let cfg = Config::parse("[backends.gemini]\nrewrite_job_urls = true\n").unwrap();
+        let issues = cfg.validate();
+        assert!(errors(&cfg).is_empty(), "a warning, not an error");
+        assert!(
+            issues.iter().any(|i| i.level == IssueLevel::Warning
+                && i.message
+                    == "backends.gemini.rewrite_job_urls only applies to Higgsfield and is ignored"),
+            "{issues:?}"
         );
     }
 

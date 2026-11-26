@@ -3,7 +3,7 @@
 //! `stream` fields, header redaction for storage, and error bodies shaped for each API family.
 
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use gateway_core::types::ApiFormat;
@@ -38,6 +38,39 @@ pub fn connection_tokens(headers: &HeaderMap) -> Vec<String> {
         .map(|t| t.trim().to_ascii_lowercase())
         .filter(|t| !t.is_empty())
         .collect()
+}
+
+/// The address the client reached this listener at, as a base URL without a trailing slash:
+/// `https://gateway.lan:4000/higgsfield`. The scheme is the listener's own; the authority is the one the
+/// request named (the request target's under HTTP/2, the `Host` header otherwise); `prefix` is the
+/// provider prefix the client's path began with, as the client spelled it. The authority is the client's
+/// word and ends up in an answer, so it is taken only when it is a plain `host[:port]`; anything else
+/// gives `None`.
+pub fn client_base(
+    tls: bool,
+    uri: &Uri,
+    headers: &HeaderMap,
+    prefix: Option<&str>,
+) -> Option<String> {
+    let authority = match uri.authority() {
+        Some(authority) => authority.as_str(),
+        None => headers.get(header::HOST)?.to_str().ok()?,
+    };
+    let plain = |s: &str, also: &[char]| {
+        !s.is_empty()
+            && s.len() <= 255
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || also.contains(&c))
+    };
+    if !plain(authority, &['.', ':', '[', ']']) || authority.starts_with(':') {
+        return None;
+    }
+    let scheme = if tls { "https" } else { "http" };
+    match prefix {
+        None => Some(format!("{scheme}://{authority}")),
+        Some(prefix) if plain(prefix, &[]) => Some(format!("{scheme}://{authority}/{prefix}")),
+        Some(_) => None,
+    }
 }
 
 /// The headers to forward to the other side: everything but hop-by-hop ones, `host`, and (when `strip_length`)
@@ -624,6 +657,97 @@ mod tests {
             crate::rejection::error_summary(&body).as_deref(),
             Some("request blocked by gateway DLP policy (rule aws-access-key-id)")
         );
+    }
+
+    /// The base a URL handed back to a client is built on: the listener's scheme, the host the client
+    /// named and the prefix it used. The host is the client's word and ends up in an answer, so anything
+    /// but a plain `host[:port]` gives no base.
+    #[test]
+    fn the_client_base_is_the_listeners_scheme_the_named_host_and_the_prefix() {
+        let host = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, value.parse().unwrap());
+            headers
+        };
+        let origin_form: Uri = "/higgsfield/z-image/turbo".parse().unwrap();
+        assert_eq!(
+            client_base(
+                true,
+                &origin_form,
+                &host("gateway.lan:4000"),
+                Some("higgsfield")
+            )
+            .as_deref(),
+            Some("https://gateway.lan:4000/higgsfield")
+        );
+        assert_eq!(
+            client_base(
+                false,
+                &origin_form,
+                &host("127.0.0.1:44000"),
+                Some("Higgsfield")
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:44000/Higgsfield"),
+            "the prefix as the client spelled it"
+        );
+        assert_eq!(
+            client_base(false, &origin_form, &host("[fd00::5]:4010"), None).as_deref(),
+            Some("http://[fd00::5]:4010"),
+            "a listener of the backend's own has no prefix"
+        );
+        assert_eq!(
+            client_base(true, &origin_form, &host("gw.example"), None).as_deref(),
+            Some("https://gw.example")
+        );
+        // HTTP/2 carries the authority in the request target and no Host header.
+        let absolute: Uri = "https://gateway.lan:4000/higgsfield/z-image/turbo"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            client_base(true, &absolute, &HeaderMap::new(), Some("higgsfield")).as_deref(),
+            Some("https://gateway.lan:4000/higgsfield")
+        );
+        assert_eq!(
+            client_base(true, &absolute, &host("other.example"), None).as_deref(),
+            Some("https://gateway.lan:4000"),
+            "the request target's authority comes first"
+        );
+        assert_eq!(
+            client_base(false, &origin_form, &HeaderMap::new(), None),
+            None
+        );
+        for hostile in [
+            "user:pass@gateway.lan",
+            "gateway.lan/evil",
+            "gateway.lan?x=1",
+            "gate way",
+            "gateway.lan\"",
+            "gateway.lan\\",
+            ":4000",
+            "",
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Ok(value) = HeaderValue::from_str(hostile) {
+                headers.insert(header::HOST, value);
+            }
+            assert_eq!(
+                client_base(false, &origin_form, &headers, None),
+                None,
+                "{hostile:?}"
+            );
+        }
+        assert_eq!(
+            client_base(
+                false,
+                &origin_form,
+                &host("gateway.lan"),
+                Some("higgs/field")
+            ),
+            None
+        );
+        let long = format!("{}.lan", "a".repeat(260));
+        assert_eq!(client_base(false, &origin_form, &host(&long), None), None);
     }
 
     #[tokio::test]

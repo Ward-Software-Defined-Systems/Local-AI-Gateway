@@ -85,6 +85,11 @@ listen = []
 upstream = "https://api.higgsfield.ai"
 capture_bodies = true
 record_passthrough = true
+# Higgsfield answers a submission with the status_url and cancel_url of the request, on its own host. With
+# this on, the gateway moves those two URLs to the address the client used, so a client that follows them
+# (the official SDKs do) keeps asking the gateway and the result is recorded. It is the one change the
+# gateway makes to a response body. Turn it off behind a proxy that changes the scheme or the host.
+rewrite_job_urls = true
 tls = "off"
 
 # One listener for every backend. The target is picked per request: an explicit prefix (/anthropic/...,

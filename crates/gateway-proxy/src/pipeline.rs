@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 use crate::capture::{BodyCapture, Timeline};
 use crate::error::ProxyError;
+use crate::higgsfield;
 use crate::http;
 use crate::listener::{BackendUpstream, ListenerMode, ProxyState, TargetFlags};
 use crate::parsers::{self, StreamParser, WallClock};
@@ -83,6 +84,10 @@ pub struct RequestMeta {
     pub model_requested: Option<String>,
     pub is_cloud: bool,
     pub streamed: bool,
+    /// The address the client reached this listener at, with the provider prefix it used
+    /// (`https://gateway.lan:4000/higgsfield`); `None` when the request named no usable host. It is what
+    /// a URL in an answer is moved to when the gateway keeps a client's follow-up calls on itself.
+    pub client_base: Option<String>,
 }
 
 impl RequestMeta {
@@ -114,6 +119,11 @@ impl RequestMeta {
                 },
             },
         };
+        // The prefix as the client spelled it (`/Higgsfield/…` is taken too), for URLs handed back to it.
+        let client_prefix = (routed_by == RoutedBy::Prefix)
+            .then(|| path.trim_start_matches('/').split('/').next())
+            .flatten();
+        let client_base = http::client_base(st.listener.tls, req.uri(), headers, client_prefix);
         // A backend this listener cannot reach leaves placeholders; `handle` refuses the request.
         let (upstream, flags) = match st.listener.target(backend) {
             Some(target) => (target.upstream.clone(), target.flags),
@@ -123,6 +133,7 @@ impl RequestMeta {
                     capture_bodies: true,
                     record_passthrough: true,
                     rewrite_include_usage: false,
+                    rewrite_job_urls: false,
                 },
             ),
         };
@@ -153,6 +164,7 @@ impl RequestMeta {
             // recognised once the body names one.
             is_cloud: decided && backend.is_cloud_provider(),
             streamed: false,
+            client_base,
         }
     }
 
@@ -750,7 +762,23 @@ async fn inference(st: ProxyState, mut meta: RequestMeta, req: Request) -> Respo
                 timeline: Timeline::new(meta.started),
                 capture_bodies,
             };
-            drive(upstream.bytes_stream(), finisher)
+            // Higgsfield names a request's status and cancel URLs on its own origin. Its answer is read
+            // whole (a few hundred bytes) and the two URLs are moved to the address the client used
+            // before it goes on, so the parser and the capture see what the client receives.
+            match higgsfield::rewrite_target(&meta, &resp_headers) {
+                Some(client_base) => {
+                    let answer = match higgsfield::read_answer(upstream).await {
+                        Ok(whole) => {
+                            let moved =
+                                higgsfield::rewrite_job_urls(&whole, &meta.upstream, client_base);
+                            higgsfield::one_chunk(moved.map(Bytes::from).unwrap_or(whole))
+                        }
+                        Err(as_sent) => as_sent,
+                    };
+                    drive(answer, finisher)
+                }
+                None => drive(upstream.bytes_stream(), finisher),
+            }
         }
         None => Body::from_stream(
             upstream

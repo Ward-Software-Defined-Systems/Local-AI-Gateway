@@ -5,10 +5,7 @@
 //! arrives later on the request's status URL.
 
 use super::{Parsed, StreamParser, WallClock};
-use crate::higgsfield::JobAnswer;
-
-/// A receipt is a few hundred bytes; an answer longer than this is not one.
-const RECEIPT_CAP: usize = 256 * 1024;
+use crate::higgsfield::{ANSWER_CAP, JobAnswer};
 
 #[derive(Debug, Default)]
 pub struct SubmitParser {
@@ -24,7 +21,7 @@ impl SubmitParser {
 
 impl StreamParser for SubmitParser {
     fn push(&mut self, chunk: &[u8]) {
-        if self.buf.len() + chunk.len() <= RECEIPT_CAP {
+        if self.buf.len() + chunk.len() <= ANSWER_CAP {
             self.buf.extend_from_slice(chunk);
         } else {
             self.overflow = true;
@@ -108,7 +105,7 @@ mod tests {
         assert_eq!(ended.job_id.as_deref(), Some("r1"));
         assert!(!ended.job_pending);
         let mut big = br#"{"status":"queued","pad":""#.to_vec();
-        big.extend(std::iter::repeat_n(b'x', RECEIPT_CAP));
+        big.extend(std::iter::repeat_n(b'x', ANSWER_CAP));
         big.extend_from_slice(br#""}"#);
         assert!(
             parse_all(Box::new(SubmitParser::new()), &big, 4096).is_none(),
