@@ -995,7 +995,8 @@ impl Finisher {
             RequestKind::Http
         };
 
-        // Response-side scan on the reassembled text; the raw copy is what gets stored (redacted).
+        // Response-side scan on the reassembled text; the raw copy is what gets stored (redacted). An
+        // answer of Higgsfield's API is not a model's reply and is stored as it came.
         let scan_ctx = ScanContext {
             request_id: meta.id,
             backend: meta.backend,
@@ -1007,13 +1008,14 @@ impl Finisher {
             is_cloud: meta.is_cloud,
             direction: Direction::Response,
         };
-        let response_scan = if parsed.text.is_empty() {
-            ScanOutcome::clean()
-        } else {
-            st.ctx
-                .scanner()
-                .scan_response(&scan_ctx, &parsed.text, &raw)
-        };
+        let response_scan =
+            if parsed.text.is_empty() || !higgsfield::answers_are_scanned(meta.backend) {
+                ScanOutcome::clean()
+            } else {
+                st.ctx
+                    .scanner()
+                    .scan_response(&scan_ctx, &parsed.text, &raw)
+            };
         let mut findings = request_findings;
         findings.extend(response_scan.findings.clone());
 

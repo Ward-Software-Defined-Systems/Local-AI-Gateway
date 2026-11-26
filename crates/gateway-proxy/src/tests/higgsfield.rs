@@ -1436,3 +1436,85 @@ async fn an_estimate_that_cannot_be_had_leaves_the_request_unpriced() {
     let (row, _) = next_update(&mut fx.updates).await;
     assert_eq!(row.actual_cost_usd, Some(0.094));
 }
+
+/// A scanner that finds nothing and keeps note of what it was shown.
+#[derive(Default)]
+struct Watching {
+    /// The backend and the body of each request it was given.
+    requests: Mutex<Vec<(Backend, String)>>,
+    /// The backend and the text of each answer it was given.
+    answers: Mutex<Vec<(Backend, String)>>,
+}
+
+impl RequestScanner for Watching {
+    fn scan_request(&self, ctx: &ScanContext, body: &[u8]) -> ScanOutcome {
+        let body = String::from_utf8_lossy(body).into_owned();
+        self.requests.lock().unwrap().push((ctx.backend, body));
+        ScanOutcome::clean()
+    }
+
+    fn scan_response(&self, ctx: &ScanContext, text: &str, _raw: &[u8]) -> ScanOutcome {
+        let text = text.to_string();
+        self.answers.lock().unwrap().push((ctx.backend, text));
+        ScanOutcome::clean()
+    }
+}
+
+/// Everything sent to Higgsfield is scanned and nothing it answers is. Its answers are not a model's words,
+/// and the storage URL an upload slot hands out is signed with a key id that a scan would report as leaked
+/// at every upload. The same kind of call to another provider has its answer scanned as before.
+#[tokio::test]
+async fn what_is_sent_to_higgsfield_is_scanned_and_what_it_answers_is_not() {
+    let watching = Arc::new(Watching::default());
+    let mut fx = unified(Options {
+        scanner: Some(watching.clone()),
+        ..unpriced()
+    })
+    .await;
+    let sent = [
+        (
+            "/higgsfield/files/generate-upload-url",
+            r#"{"content_type":"image/png"}"#,
+        ),
+        (
+            "/higgsfield/estimate/z-image/turbo",
+            r#"{"prompt":"a lighthouse"}"#,
+        ),
+        ("/higgsfield/z-image/turbo", r#"{"prompt":"a harbour"}"#),
+    ];
+    for (path, body) in sent {
+        let resp = fx.post(path, body).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "{path}");
+        assert!(!resp.text().await.unwrap().is_empty(), "{path}");
+        let record = next_record(&mut fx.proxy.events).await;
+        assert_eq!(record.backend, Backend::Higgsfield, "{path}");
+    }
+    assert_eq!(
+        *watching.requests.lock().unwrap(),
+        sent.map(|(_, body)| (Backend::Higgsfield, body.to_string())),
+        "each body bound for Higgsfield was scanned"
+    );
+    assert!(
+        watching.answers.lock().unwrap().is_empty(),
+        "no answer of Higgsfield's was"
+    );
+
+    let resp = fx
+        .client
+        .post(format!("{}/openai/v1/files", fx.proxy.url))
+        .header(header::AUTHORIZATION, "Bearer sk-test")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(r#"{"purpose":"batch"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let answer = resp.text().await.unwrap();
+    let record = next_record(&mut fx.proxy.events).await;
+    assert_eq!(record.api_format, ApiFormat::CloudPassthrough);
+    assert_eq!(
+        *watching.answers.lock().unwrap(),
+        [(Backend::OpenAi, answer)],
+        "another provider's answer to such a call is scanned"
+    );
+}

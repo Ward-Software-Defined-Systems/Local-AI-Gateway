@@ -23,6 +23,9 @@
 //!   what an accepted generation costs is asked of the API's own estimate endpoint (`CostProbe`).
 //!
 //! The last two are switches of the backend (`rewrite_job_urls`, `estimate_cost`).
+//!
+//! And one thing the pipeline does to every other backend's answers it does not do to this one's: scan
+//! them for secrets (`answers_are_scanned`).
 
 use std::pin::Pin;
 use std::time::Duration;
@@ -625,6 +628,18 @@ fn word(value: &str, max: usize) -> Option<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     plain.then(|| value.to_string())
+}
+
+/// Whether an answer from `backend` is given to the response scan. Higgsfield's are not. That scan is for
+/// what a model wrote, and nothing this API answers is that: a receipt, a status, a price, an upload slot.
+/// What its answers do carry is addresses in its storage, and a signed address names the key it was signed
+/// with. An upload slot's `upload_url` is a presigned URL (the reference shows an `x-amz-tagging` header
+/// to send with it), so its query holds the storage's access key id, and a session token when that key is
+/// a temporary one. To the scan those are a leaked AWS key, found again each time a client asks where to
+/// put a reference image. Everything sent to the API is scanned as for any provider; this is about its
+/// answers alone.
+pub fn answers_are_scanned(backend: Backend) -> bool {
+    backend != Backend::Higgsfield
 }
 
 #[cfg(test)]
