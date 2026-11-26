@@ -17,6 +17,7 @@ export type ApiFormat =
   | 'gemini_generate'
   | 'gemini_embed'
   | 'gemini_interactions'
+  | 'higgsfield_generate'
   | 'passthrough'
   | 'cloud_passthrough'
 export type RequestKind = 'http' | 'upgrade' | 'load'
@@ -411,6 +412,7 @@ export const API_FORMATS: ApiFormat[] = [
   'gemini_generate',
   'gemini_embed',
   'gemini_interactions',
+  'higgsfield_generate',
   'passthrough',
   'cloud_passthrough',
 ]

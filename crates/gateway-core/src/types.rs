@@ -363,6 +363,10 @@ pub enum ApiFormat {
     /// or an SSE stream of events.
     #[serde(rename = "gemini_interactions")]
     GeminiInteractions,
+    /// A Higgsfield generation submission, `POST /{endpoint id}`: the model is the path, the answer is a
+    /// receipt that names a job, and the result is read later from the job's status.
+    #[serde(rename = "higgsfield_generate")]
+    HiggsfieldGenerate,
     /// Everything else, recorded as metadata only.
     #[serde(rename = "passthrough")]
     Passthrough,
@@ -374,7 +378,7 @@ pub enum ApiFormat {
 }
 
 impl ApiFormat {
-    pub const ALL: [ApiFormat; 14] = [
+    pub const ALL: [ApiFormat; 15] = [
         ApiFormat::OllamaNative,
         ApiFormat::OllamaEmbeddings,
         ApiFormat::OpenAiChat,
@@ -387,6 +391,7 @@ impl ApiFormat {
         ApiFormat::GeminiGenerate,
         ApiFormat::GeminiEmbed,
         ApiFormat::GeminiInteractions,
+        ApiFormat::HiggsfieldGenerate,
         ApiFormat::Passthrough,
         ApiFormat::CloudPassthrough,
     ];
@@ -405,6 +410,7 @@ impl ApiFormat {
             ApiFormat::GeminiGenerate => "gemini_generate",
             ApiFormat::GeminiEmbed => "gemini_embed",
             ApiFormat::GeminiInteractions => "gemini_interactions",
+            ApiFormat::HiggsfieldGenerate => "higgsfield_generate",
             ApiFormat::Passthrough => "passthrough",
             ApiFormat::CloudPassthrough => "cloud_passthrough",
         }
@@ -923,6 +929,8 @@ mod request_tests {
         assert!(ApiFormat::OpenAiChat.is_inference());
         assert!(ApiFormat::GeminiInteractions.is_inference());
         assert!(!ApiFormat::GeminiInteractions.is_embeddings());
+        assert!(ApiFormat::HiggsfieldGenerate.is_inference());
+        assert!(!ApiFormat::HiggsfieldGenerate.has_engine_timings());
         assert!(!ApiFormat::Passthrough.is_inference());
         assert!(ApiFormat::OllamaEmbeddings.is_embeddings());
         assert!(ApiFormat::OllamaNative.has_engine_timings());

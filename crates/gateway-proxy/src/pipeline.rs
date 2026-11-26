@@ -1274,6 +1274,7 @@ fn error_format(meta: &RequestMeta) -> ApiFormat {
             match meta.backend {
                 Backend::Anthropic => ApiFormat::AnthropicMessages,
                 Backend::Gemini => ApiFormat::GeminiGenerate,
+                Backend::Higgsfield => ApiFormat::HiggsfieldGenerate,
                 _ => ApiFormat::OpenAiChat,
             }
         }

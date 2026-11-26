@@ -131,6 +131,12 @@ pub fn request_fields_for(format: ApiFormat, path: &str, body: &[u8]) -> Request
                 json: serde_json::from_slice::<Value>(body).ok(),
             }
         }
+        // Higgsfield's model is the endpoint the request was posted to, and it streams nothing.
+        ApiFormat::HiggsfieldGenerate => RequestFields {
+            model: crate::higgsfield::endpoint_id(path).map(str::to_string),
+            streamed: false,
+            json: serde_json::from_slice::<Value>(body).ok(),
+        },
         _ => request_fields(format, body),
     }
 }
@@ -264,6 +270,8 @@ pub fn error_body(
         }),
         // The Interactions API's own errors are `{"error":{"message","code"}}` with a string code.
         ApiFormat::GeminiInteractions => json!({"error": {"message": message, "code": code}}),
+        // Higgsfield's errors are `{"detail": …}`; the object form is the one that carries a code.
+        ApiFormat::HiggsfieldGenerate => json!({"detail": {"code": code, "message": message}}),
         ApiFormat::Passthrough | ApiFormat::CloudPassthrough => {
             return (
                 HeaderValue::from_static("text/plain; charset=utf-8"),
@@ -569,6 +577,53 @@ mod tests {
         let (_, body) = error_body(ApiFormat::GeminiEmbed, StatusCode::BAD_GATEWAY, "down", "x");
         assert_eq!(val(&body)["error"]["status"], json!("UNAVAILABLE"));
         assert_eq!(val(&body)["error"]["code"], json!(502));
+    }
+
+    /// Higgsfield's model is the endpoint the request was posted to; a `model` in the body is a model
+    /// parameter like any other and is not read as the request's model.
+    #[test]
+    fn higgsfield_requests_take_the_model_from_the_path_and_never_stream() {
+        let fields = request_fields_for(
+            ApiFormat::HiggsfieldGenerate,
+            "/xai/grok-imagine-image-2.0",
+            br#"{"prompt":"a lighthouse","stream":true,"model":"something else"}"#,
+        );
+        assert_eq!(fields.model.as_deref(), Some("xai/grok-imagine-image-2.0"));
+        assert!(!fields.streamed);
+        assert_eq!(fields.json.unwrap()["prompt"], json!("a lighthouse"));
+        let fields = request_fields_for(
+            ApiFormat::HiggsfieldGenerate,
+            "/higgsfield-ai/soul/v2/standard/",
+            b"not json",
+        );
+        assert_eq!(
+            fields.model.as_deref(),
+            Some("higgsfield-ai/soul/v2/standard")
+        );
+        assert!(fields.json.is_none());
+    }
+
+    #[test]
+    fn higgsfield_error_bodies_use_its_detail_object() {
+        let (ct, body) = error_body(
+            ApiFormat::HiggsfieldGenerate,
+            StatusCode::FORBIDDEN,
+            "request blocked by gateway DLP policy (rule aws-access-key-id)",
+            "dlp_blocked",
+        );
+        assert_eq!(ct, "application/json");
+        assert_eq!(
+            val(&body),
+            json!({"detail": {
+                "code": "dlp_blocked",
+                "message": "request blocked by gateway DLP policy (rule aws-access-key-id)"
+            }})
+        );
+        // The gateway's own summary of its own error reads the message back.
+        assert_eq!(
+            crate::rejection::error_summary(&body).as_deref(),
+            Some("request blocked by gateway DLP policy (rule aws-access-key-id)")
+        );
     }
 
     #[tokio::test]

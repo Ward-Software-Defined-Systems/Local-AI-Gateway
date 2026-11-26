@@ -11,6 +11,7 @@
 pub mod anthropic;
 pub mod embeddings;
 pub mod gemini;
+pub mod higgsfield;
 pub mod interactions;
 pub mod line_buffer;
 pub mod ollama;
@@ -194,6 +195,8 @@ pub fn select(
             embeddings::Flavor::Gemini,
         )),
         ApiFormat::GeminiInteractions => Box::new(interactions::InteractionsParser::new(streamed)),
+        // A receipt, always one JSON object: Higgsfield streams nothing.
+        ApiFormat::HiggsfieldGenerate => Box::new(higgsfield::SubmitParser::new()),
     })
 }
 

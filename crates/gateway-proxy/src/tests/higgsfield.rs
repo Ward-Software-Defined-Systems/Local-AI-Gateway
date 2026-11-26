@@ -29,10 +29,12 @@ struct Call {
 /// A stand-in for `api.higgsfield.ai`. A submission is answered `queued` with a status and a cancel URL of
 /// the mock's own origin, as Higgsfield names its own; a status read takes the next word of `statuses`
 /// (the last one repeats, `completed` when none was given); a cancel answers 202; an estimate a price.
+/// `refusal`, when set, is what the next submission is answered with instead.
 #[derive(Clone, Default)]
 struct Higgsfield {
     calls: Arc<Mutex<Vec<Call>>>,
     statuses: Arc<Mutex<VecDeque<&'static str>>>,
+    refusal: Arc<Mutex<Option<(StatusCode, Value)>>>,
 }
 
 impl Higgsfield {
@@ -85,9 +87,16 @@ impl Higgsfield {
                     "upload_headers": {"Content-Type": "image/png"},
                 }),
             ),
-            ("POST", [_, _, ..]) => answer(StatusCode::OK, status_body(&origin, JOB, "queued")),
+            ("POST", [_, _, ..]) => match self.refusal.lock().unwrap().take() {
+                Some((status, body)) => answer(status, body),
+                None => answer(StatusCode::OK, status_body(&origin, JOB, "queued")),
+            },
             _ => answer(StatusCode::NOT_FOUND, json!({"detail": "Not Found"})),
         }
+    }
+
+    fn refuse_next(&self, status: StatusCode, body: Value) {
+        *self.refusal.lock().unwrap() = Some((status, body));
     }
 
     fn next_status(&self) -> &'static str {
@@ -242,6 +251,182 @@ async fn the_prefix_reaches_higgsfield_with_the_clients_own_key() {
     );
     assert!(fx.lmstudio.lock().unwrap().is_empty());
     assert!(fx.openai.lock().unwrap().is_empty());
+
+    // The submission is a generation: a feed row whose model is the endpoint it was posted to.
+    assert_eq!(record.api_format, ApiFormat::HiggsfieldGenerate);
+    assert!(record.is_feed_row());
+    assert_eq!(record.model_requested.as_deref(), Some("z-image/turbo"));
+    assert_eq!(record.model_resolved.as_deref(), Some("z-image/turbo"));
+    assert_eq!(record.outcome, Outcome::Completed);
+    assert_eq!(
+        record.stop_reason.as_deref(),
+        Some("queued"),
+        "the receipt's status"
+    );
+    assert!(!record.streamed);
+    assert_eq!((record.prompt_tokens, record.gen_tokens), (None, None));
+    assert_eq!(record.tokens_per_sec, None);
+    assert_eq!(record.ttft_ms, None);
+    assert_eq!(record.actual_cost_usd, None);
+    assert!(record.hypothetical_cost.is_empty());
+}
+
+/// A secret in a prompt is refused before anything is sent, in the shape Higgsfield's own errors take, so
+/// its clients show the gateway's reason.
+#[tokio::test]
+async fn a_generation_carrying_a_secret_is_blocked_in_higgsfields_error_shape() {
+    let mut fx = unified(Options {
+        scanner: Some(Arc::new(BlockAkia {
+            calls: AtomicUsize::new(0),
+        })),
+        ..Default::default()
+    })
+    .await;
+    let resp = fx
+        .post(
+            "/higgsfield/xai/grok-imagine-image-2.0",
+            r#"{"prompt":"a poster that reads AKIAIOSFODNN7EXAMPLE"}"#,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(resp.headers().get("x-gateway-blocked").unwrap(), "dlp");
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body,
+        json!({"detail": {
+            "code": "dlp_blocked",
+            "message": "request blocked by gateway DLP policy (rule aws-access-key-id)"
+        }})
+    );
+    let record = next_record(&mut fx.proxy.events).await;
+    assert_eq!(
+        record.outcome,
+        Outcome::Blocked {
+            rule_id: "aws-access-key-id".into()
+        }
+    );
+    assert_eq!(record.api_format, ApiFormat::HiggsfieldGenerate);
+    assert_eq!(
+        record.model_requested.as_deref(),
+        Some("xai/grok-imagine-image-2.0")
+    );
+    assert!(fx.higgsfield.calls().is_empty(), "nothing left the machine");
+}
+
+/// Higgsfield's own refusal reaches the client as it was sent and is recorded with its message: the field
+/// and what was wrong with it, not the value the client sent.
+#[tokio::test]
+async fn a_refused_generation_is_recorded_with_higgsfields_message() {
+    let mut fx = unified(Options::default()).await;
+    let refusal = json!({"detail": [{
+        "type": "literal_error",
+        "loc": ["body", "resolution"],
+        "msg": "Input should be '1k' or '2k'",
+        "input": "8k",
+    }]});
+    fx.higgsfield
+        .refuse_next(StatusCode::UNPROCESSABLE_ENTITY, refusal.clone());
+    let resp = fx
+        .post(
+            "/higgsfield/z-image/turbo",
+            r#"{"prompt":"x","resolution":"8k"}"#,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body, refusal, "the client gets Higgsfield's answer");
+    let record = next_record(&mut fx.proxy.events).await;
+    assert_eq!(
+        record.outcome,
+        Outcome::Failed {
+            status: 422,
+            source: FailureSource::Upstream
+        }
+    );
+    assert_eq!(
+        record.error_summary.as_deref(),
+        Some("resolution: Input should be '1k' or '2k'")
+    );
+    assert_eq!(record.stop_reason, None);
+
+    fx.higgsfield.refuse_next(
+        StatusCode::UNAUTHORIZED,
+        json!({"detail": "Invalid credentials"}),
+    );
+    let resp = fx
+        .post("/higgsfield/z-image/turbo", r#"{"prompt":"x"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let record = next_record(&mut fx.proxy.events).await;
+    assert_eq!(record.error_summary.as_deref(), Some("Invalid credentials"));
+}
+
+/// Calls of the API itself are not generations: one with a body is scanned and kept as cloud passthrough,
+/// and the gateway's own refusal of any of them takes Higgsfield's error shape too.
+#[tokio::test]
+async fn higgsfields_other_calls_are_scanned_and_refused_in_its_shape() {
+    let mut fx = unified(Options::default()).await;
+    let resp = fx
+        .post(
+            "/higgsfield/files/generate-upload-url",
+            r#"{"content_type":"image/png"}"#,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["upload_url"],
+        "https://storage.example.com/presigned-upload-url"
+    );
+    let record = next_record(&mut fx.proxy.events).await;
+    assert_eq!(record.api_format, ApiFormat::CloudPassthrough);
+    assert_eq!(record.model_requested, None);
+    assert!(!record.is_feed_row());
+
+    let resp = fx
+        .post(
+            "/higgsfield/estimate/z-image/turbo",
+            r#"{"prompt":"a lighthouse"}"#,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let record = next_record(&mut fx.proxy.events).await;
+    assert_eq!(
+        record.api_format,
+        ApiFormat::CloudPassthrough,
+        "an estimate is not a generation"
+    );
+    assert_eq!(fx.higgsfield.last().path, "/estimate/z-image/turbo");
+
+    let seen = fx.higgsfield.calls().len();
+    let resp = fx
+        .get(&format!("/higgsfield/requests/{JOB}/status"))
+        .header("x-goog-api-key", "a-gemini-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["detail"]["code"], "credential_mismatch", "{body}");
+    assert!(
+        body["detail"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("x-goog-api-key"),
+        "{body}"
+    );
+    let _ = next_record(&mut fx.proxy.events).await;
+    assert_eq!(fx.higgsfield.calls().len(), seen, "nothing was sent");
 }
 
 /// A status read has no body: it is forwarded and recorded as a passthrough row, like any provider's GET.

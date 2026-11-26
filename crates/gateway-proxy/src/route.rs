@@ -263,7 +263,9 @@ pub fn compatible(format: ApiFormat, backend: Backend) -> bool {
                 | CloudPassthrough
         ),
         // None of the language model formats: an OpenAI chat request under `/higgsfield/` is refused.
-        Backend::Higgsfield => matches!(format, Passthrough | CloudPassthrough),
+        Backend::Higgsfield => {
+            matches!(format, HiggsfieldGenerate | Passthrough | CloudPassthrough)
+        }
     }
 }
 
@@ -648,6 +650,17 @@ mod tests {
         assert!(compatible(GeminiInteractions, Backend::Gemini));
         assert!(!compatible(GeminiInteractions, Backend::Anthropic));
         assert!(!compatible(GeminiInteractions, Backend::OpenAi));
+        // Higgsfield takes its own format and none of the language model ones; nobody else takes its.
+        for format in ApiFormat::ALL {
+            assert_eq!(
+                compatible(format, Backend::Higgsfield),
+                matches!(format, HiggsfieldGenerate | Passthrough | CloudPassthrough),
+                "{format}"
+            );
+        }
+        for backend in [Backend::Anthropic, Backend::Gemini, Backend::OpenAi] {
+            assert!(!compatible(HiggsfieldGenerate, backend), "{backend}");
+        }
         assert!(compatible(OpenAiEmbeddings, Backend::Gemini));
         assert!(!compatible(AnthropicMessages, Backend::Gemini));
         assert!(!compatible(OpenAiResponses, Backend::Gemini));

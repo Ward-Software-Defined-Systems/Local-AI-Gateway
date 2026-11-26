@@ -10,15 +10,18 @@ use serde_json::Value;
 pub const ERROR_MESSAGE_MAX: usize = 256;
 
 /// The message of an error body: `error.message` when that is a string, `error` itself when it is one,
-/// otherwise the first line of the text. Cut at `ERROR_MESSAGE_MAX` on a character boundary.
+/// a top-level `message`, the message of a `detail` (`detail_message`), otherwise the first line of the
+/// text. Cut at `ERROR_MESSAGE_MAX` on a character boundary.
 pub fn error_summary(body: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(body);
     let message = match serde_json::from_str::<Value>(text.trim()) {
-        Ok(json) => in_stream_error(&json).or_else(|| {
-            json.get("message")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        }),
+        Ok(json) => in_stream_error(&json)
+            .or_else(|| {
+                json.get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .or_else(|| detail_message(&json)),
         Err(_) => text
             .lines()
             .map(str::trim)
@@ -45,6 +48,43 @@ pub fn in_stream_error(frame: &Value) -> Option<String> {
         other => other.to_string(),
     };
     Some(truncate(&message, 1024).to_string())
+}
+
+/// The message of a `{"detail": …}` error body, the shape Higgsfield answers with: the detail itself when
+/// it is a string; for a list (a refused parameter) each item's field and `msg`; for an object its
+/// `message`. Never the detail as a whole: a validation item also carries the value it refused, which is
+/// part of the client's request, and this line is logged.
+fn detail_message(body: &Value) -> Option<String> {
+    match body.as_object()?.get("detail")? {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .filter_map(|item| {
+                    let message = item.get("msg")?.as_str()?;
+                    let field = item
+                        .get("loc")
+                        .and_then(Value::as_array)
+                        .and_then(|loc| loc.last())
+                        .and_then(|last| match last {
+                            Value::String(name) => Some(name.clone()),
+                            Value::Number(index) => Some(index.to_string()),
+                            _ => None,
+                        });
+                    Some(match field {
+                        Some(field) => format!("{field}: {message}"),
+                        None => message.to_string(),
+                    })
+                })
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("; "))
+        }
+        Value::Object(fields) => fields
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        _ => None,
+    }
 }
 
 /// `(input_tokens, context_length)` when `message` is one of the engines' context-overflow errors.
@@ -226,6 +266,42 @@ mod tests {
             ERROR_MESSAGE_MAX - 1,
             "cut on a character boundary"
         );
+    }
+
+    /// Higgsfield's three error shapes, as its reference gives them. The validation item's `input` is the
+    /// client's own value and stays out of the summary.
+    #[test]
+    fn a_detail_summarises_to_its_message_and_never_to_the_refused_input() {
+        assert_eq!(
+            error_summary(br#"{"detail":"Invalid credentials"}"#).as_deref(),
+            Some("Invalid credentials")
+        );
+        assert_eq!(
+            error_summary(
+                br#"{"detail":{"code":"account_queue_full","message":"Too many queued generations for this account","retryable":true,"limit":40,"retry_after_seconds":30}}"#
+            )
+            .as_deref(),
+            Some("Too many queued generations for this account")
+        );
+        let validation = br#"{"detail":[{"type":"literal_error","loc":["body","resolution"],"msg":"Input should be '1k' or '2k'","input":"a secret the client sent"},{"type":"missing","loc":["body","prompt"],"msg":"Field required","input":{"resolution":"8k"}}]}"#;
+        assert_eq!(
+            error_summary(validation).as_deref(),
+            Some("resolution: Input should be '1k' or '2k'; prompt: Field required")
+        );
+        assert_eq!(
+            error_summary(br#"{"detail":[{"loc":["body",0],"msg":"too long"},{"msg":"bad"}]}"#)
+                .as_deref(),
+            Some("0: too long; bad")
+        );
+        for unreadable in [
+            r#"{"detail":{"code":"x","input":"a secret the client sent"}}"#,
+            r#"{"detail":[{"input":"a secret the client sent"}]}"#,
+            r#"{"detail":7}"#,
+            r#"{"detail":null}"#,
+            r#"{"detail":""}"#,
+        ] {
+            assert_eq!(error_summary(unreadable.as_bytes()), None, "{unreadable}");
+        }
     }
 
     #[test]

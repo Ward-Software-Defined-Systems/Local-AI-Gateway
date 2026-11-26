@@ -1,0 +1,99 @@
+//! Higgsfield's answer to a generation submission: one small JSON object, a receipt rather than a result
+//! (`{"status": "queued", "request_id": "…", "status_url": "…", "cancel_url": "…"}`). There are no tokens
+//! and no reply text in it; the status is kept as the stop reason, which is where a generation's state is
+//! shown. The result arrives later on the request's status URL.
+
+use super::{Parsed, StreamParser, WallClock};
+use crate::higgsfield::JobAnswer;
+
+/// A receipt is a few hundred bytes; an answer longer than this is not one.
+const RECEIPT_CAP: usize = 256 * 1024;
+
+#[derive(Debug, Default)]
+pub struct SubmitParser {
+    buf: Vec<u8>,
+    overflow: bool,
+}
+
+impl SubmitParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl StreamParser for SubmitParser {
+    fn push(&mut self, chunk: &[u8]) {
+        if self.buf.len() + chunk.len() <= RECEIPT_CAP {
+            self.buf.extend_from_slice(chunk);
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    fn take_text_deltas(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn awaiting_trailer(&self) -> bool {
+        false
+    }
+
+    fn finalize(self: Box<Self>, wall: &WallClock) -> Option<Parsed> {
+        if self.overflow {
+            return None;
+        }
+        let answer = JobAnswer::read(&self.buf)?;
+        Some(
+            Parsed {
+                stop_reason: answer.status,
+                ..Default::default()
+            }
+            .with_wall_timings(wall, false),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parsers::parse_all;
+
+    const RECEIPT: &[u8] = br#"{"status":"queued","request_id":"6f1c9a52-3d1e-4c0b-9a57-2f0e8d7b4c11","status_url":"https://api.higgsfield.ai/requests/6f1c9a52-3d1e-4c0b-9a57-2f0e8d7b4c11/status","cancel_url":"https://api.higgsfield.ai/requests/6f1c9a52-3d1e-4c0b-9a57-2f0e8d7b4c11/cancel"}"#;
+
+    #[test]
+    fn a_receipt_gives_its_status_as_the_stop_reason_and_no_counts() {
+        for chunk in [1, 7, 64, 4096] {
+            let parsed = parse_all(Box::new(SubmitParser::new()), RECEIPT, chunk).unwrap();
+            assert_eq!(
+                parsed.stop_reason.as_deref(),
+                Some("queued"),
+                "chunk {chunk}"
+            );
+            assert_eq!(parsed.prompt_tokens, None);
+            assert_eq!(parsed.gen_tokens, None);
+            assert_eq!(parsed.tokens_per_sec, None);
+            assert_eq!(parsed.ttft_ms, None, "nothing streams");
+            assert_eq!(parsed.model, None, "the model is the request's path");
+            assert_eq!(parsed.in_stream_error, None);
+            assert!(parsed.text.is_empty());
+            assert!(parsed.timings_estimated);
+            assert!(parsed.total_ms > 0.0);
+        }
+    }
+
+    #[test]
+    fn anything_but_a_json_object_is_no_receipt() {
+        assert!(parse_all(Box::new(SubmitParser::new()), b"", 5).is_none());
+        assert!(parse_all(Box::new(SubmitParser::new()), b"<html>", 5).is_none());
+        assert!(parse_all(Box::new(SubmitParser::new()), b"[1,2]", 5).is_none());
+        let unknown = parse_all(Box::new(SubmitParser::new()), br#"{"ok":true}"#, 5).unwrap();
+        assert_eq!(unknown.stop_reason, None, "an object without a status");
+        let mut big = br#"{"status":"queued","pad":""#.to_vec();
+        big.extend(std::iter::repeat_n(b'x', RECEIPT_CAP));
+        big.extend_from_slice(br#""}"#);
+        assert!(
+            parse_all(Box::new(SubmitParser::new()), &big, 4096).is_none(),
+            "an answer past the cap is not read"
+        );
+    }
+}

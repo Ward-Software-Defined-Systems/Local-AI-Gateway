@@ -11,6 +11,7 @@
 
 pub mod capture;
 pub mod error;
+pub mod higgsfield;
 pub mod http;
 pub mod listener;
 pub mod parsers;

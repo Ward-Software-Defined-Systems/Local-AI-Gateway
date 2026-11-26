@@ -92,8 +92,12 @@ pub fn classify(backend: Backend, method: &Method, path: &str) -> ApiFormat {
             },
             // Anthropic and OpenAI serve only the `/v1` family above.
             Backend::Anthropic | Backend::OpenAi => ApiFormat::Passthrough,
-            // Higgsfield serves none of it; its own calls are scanned as cloud passthrough.
-            Backend::Higgsfield => ApiFormat::Passthrough,
+            // Higgsfield serves none of the `/v1` family. A POST to a model's endpoint is a generation; its
+            // other calls (upload slots, estimates) are scanned as cloud passthrough.
+            Backend::Higgsfield => match crate::higgsfield::endpoint_id(path) {
+                Some(_) => ApiFormat::HiggsfieldGenerate,
+                None => ApiFormat::Passthrough,
+            },
         },
     }
 }
@@ -291,6 +295,60 @@ mod tests {
             classify(Backend::OpenAi, &post, "/v1/responses"),
             ApiFormat::OpenAiResponses
         );
+    }
+
+    /// Higgsfield's model is the path: a POST to an endpoint id is a generation, its API's own calls are
+    /// not, and the `/v1` family the other backends share stays what it is (and is refused for it later).
+    #[test]
+    fn higgsfield_posts_to_an_endpoint_are_generations_and_its_api_calls_are_not() {
+        let post = Method::POST;
+        for path in [
+            "/xai/grok-imagine-image-2.0",
+            "/z-image/turbo",
+            "/z-image/turbo/",
+            "/higgsfield-ai/soul/v2/standard",
+            "/kling-video/v3.0/pro/text-to-video",
+        ] {
+            assert_eq!(
+                classify(Backend::Higgsfield, &post, path),
+                ApiFormat::HiggsfieldGenerate,
+                "{path}"
+            );
+        }
+        for path in [
+            "/requests/6f1c9a52/cancel",
+            "/files/generate-upload-url",
+            "/estimate/z-image/turbo",
+            "/v1/custom-references",
+            "/turbo",
+            "/",
+        ] {
+            assert_eq!(
+                classify(Backend::Higgsfield, &post, path),
+                ApiFormat::Passthrough,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            classify(Backend::Higgsfield, &Method::GET, "/z-image/turbo"),
+            ApiFormat::Passthrough,
+            "GET is never a generation"
+        );
+        assert_eq!(
+            classify(Backend::Higgsfield, &post, "/v1/chat/completions"),
+            ApiFormat::OpenAiChat,
+            "the shared family keeps its name; Higgsfield does not serve it"
+        );
+        // An endpoint-shaped path is a generation on Higgsfield only.
+        for backend in Backend::ALL {
+            if backend != Backend::Higgsfield {
+                assert_eq!(
+                    classify(backend, &post, "/z-image/turbo"),
+                    ApiFormat::Passthrough,
+                    "{backend}"
+                );
+            }
+        }
     }
 
     #[test]
