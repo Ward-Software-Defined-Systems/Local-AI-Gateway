@@ -1,13 +1,14 @@
 //! Google's Gemini API: `/v1beta/models/{model}:generateContent` and `:streamGenerateContent`. Every
 //! chunk is a `GenerateContentResponse`: `candidates[].content.parts[].text` (a part marked `thought` is
 //! reasoning and counts as reply text, like the other parsers), `candidates[].finishReason` on the last
-//! chunk, `usageMetadata` (cumulative, so the last one wins; `thoughtsTokenCount` is reasoning output) and
-//! `modelVersion`. Three wire shapes: SSE frames with `?alt=sse`, one JSON object for `generateContent`,
+//! chunk, `usageMetadata` (cumulative, so the last one wins; `thoughtsTokenCount` is reasoning output,
+//! `cachedContentTokenCount` the part of the prompt read from the cache) and `modelVersion`. Three wire shapes: SSE frames with `?alt=sse`, one JSON object for `generateContent`,
 //! and a JSON array written progressively for `streamGenerateContent` without `alt=sse`, which is buffered
 //! and parsed at the end. An error is `{"error":{"code","message","status"}}`. The tests run on captures
 //! from `gemini-3.5-flash-lite` (`fixtures/gemini`); a thought part in the text, which that model never
 //! returned, is tested on the documented shape.
 
+use gateway_core::types::CacheTokens;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -57,6 +58,7 @@ struct Part {
 #[serde(default, rename_all = "camelCase")]
 struct Usage {
     prompt_token_count: Option<u64>,
+    cached_content_token_count: Option<u64>,
     candidates_token_count: Option<u64>,
     thoughts_token_count: Option<u64>,
     total_token_count: Option<u64>,
@@ -202,6 +204,10 @@ impl StreamParser for GeminiParser {
         let parsed = Parsed {
             model: self.model.clone(),
             prompt_tokens: self.usage.and_then(|u| u.prompt_token_count),
+            cache: CacheTokens {
+                read: self.usage.and_then(|u| u.cached_content_token_count),
+                ..Default::default()
+            },
             gen_tokens: generated.or((self.chunks > 0).then_some(self.chunks)),
             tokens_estimated: generated.is_none(),
             stop_reason: self
@@ -367,6 +373,27 @@ mod tests {
         );
         parser.push(b"data: {\"usageMetadata\":{\"promptTokenCount\":1,\"candidatesTokenCount\":1}}\r\n\r\n");
         assert!(!parser.awaiting_trailer());
+    }
+
+    /// The documented shape (no capture read from the cache): the cached count is part of the prompt count,
+    /// and like every zero it is left out when nothing was cached.
+    #[test]
+    fn the_cached_part_of_the_prompt_is_kept_beside_it() {
+        let body = br#"{"candidates":[{"content":{"parts":[{"text":"Hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":40000,"cachedContentTokenCount":36000,"candidatesTokenCount":2,"totalTokenCount":40002},"modelVersion":"gemini-4-carbon"}"#;
+        let parsed = parse_all(Box::new(GeminiParser::new(Mode::Single)), body, 64).unwrap();
+        assert_eq!(
+            (parsed.prompt_tokens, parsed.gen_tokens),
+            (Some(40_000), Some(2))
+        );
+        assert_eq!(
+            parsed.cache,
+            CacheTokens {
+                read: Some(36_000),
+                ..Default::default()
+            }
+        );
+        let uncached = parse_all(Box::new(GeminiParser::new(Mode::Single)), SINGLE, 64).unwrap();
+        assert_eq!(uncached.cache, CacheTokens::default());
     }
 
     /// `gemini-3-pro-image` declining to show an image (`IMAGE_RECITATION`): a 200 whose candidate has an

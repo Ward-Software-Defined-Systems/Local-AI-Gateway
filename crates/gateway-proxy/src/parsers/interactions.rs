@@ -1,7 +1,7 @@
 //! Google's Interactions API: `POST /v1beta/interactions`, which the agent application uses for image
 //! generation. Without `stream`, the answer is one interaction object: `model`, `status`, `usage`
-//! (`total_input_tokens`, `total_output_tokens`, `total_thought_tokens`, `total_tokens`, each with a
-//! per-modality breakdown) and the model's work as `steps[]` (a `thought` step carrying only a signature,
+//! (`total_input_tokens`, of which `total_cached_tokens` came from the cache, `total_output_tokens`,
+//! `total_thought_tokens`, `total_tokens`, each with a per-modality breakdown) and the model's work as `steps[]` (a `thought` step carrying only a signature,
 //! a `model_output` step whose `content[]` parts are `text` or `image` with base64 `data`). With
 //! `"stream": true` the answer is SSE: each frame's JSON names its `event_type`: `interaction.created`,
 //! `step.start`, `step.delta` (a `delta` of type `text`, `image`, `thought_summary` with `content`,
@@ -12,6 +12,7 @@
 //! streamed and cut by `max_output_tokens`, `gemini-4-argon` with a thinking summary, a 512-pixel
 //! `gemini-3.1-flash-image` answer and Google's `image/png` refusal.
 
+use gateway_core::types::CacheTokens;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -47,6 +48,7 @@ struct ContentPart {
 #[serde(default)]
 struct Usage {
     total_input_tokens: Option<u64>,
+    total_cached_tokens: Option<u64>,
     total_output_tokens: Option<u64>,
     total_thought_tokens: Option<u64>,
     total_tokens: Option<u64>,
@@ -239,6 +241,10 @@ impl StreamParser for InteractionsParser {
         let parsed = Parsed {
             model: self.model.clone(),
             prompt_tokens: self.usage.and_then(|u| u.total_input_tokens),
+            cache: CacheTokens {
+                read: self.usage.and_then(|u| u.total_cached_tokens),
+                ..Default::default()
+            },
             gen_tokens: generated.or((self.deltas > 0).then_some(self.deltas)),
             tokens_estimated: generated.is_none(),
             stop_reason: self
@@ -282,6 +288,7 @@ mod tests {
             .unwrap();
             assert_eq!(parsed.model.as_deref(), Some("gemini-3.5-flash-lite"));
             assert_eq!(parsed.prompt_tokens, Some(4));
+            assert_eq!(parsed.cache.read, Some(0), "nothing came from the cache");
             assert_eq!(parsed.gen_tokens, Some(9));
             assert!(!parsed.tokens_estimated);
             assert_eq!(parsed.stop_reason.as_deref(), Some("completed"));
@@ -361,6 +368,21 @@ mod tests {
             assert!(parsed.text.ends_with("23"), "{}", parsed.text);
             assert_eq!(parsed.text.len(), 445 + 2);
         }
+    }
+
+    /// The documented shape with a count in it; the captures all have zero.
+    #[test]
+    fn the_cached_part_of_the_input_is_kept_beside_it() {
+        let body = br#"{"model":"gemini-4-neon","status":"completed","steps":[],"usage":{"total_input_tokens":40000,"total_cached_tokens":36000,"total_output_tokens":2,"total_tokens":40002}}"#;
+        let parsed = parse_all(Box::new(InteractionsParser::new(false)), body, 64).unwrap();
+        assert_eq!(parsed.prompt_tokens, Some(40_000));
+        assert_eq!(
+            parsed.cache,
+            CacheTokens {
+                read: Some(36_000),
+                ..Default::default()
+            }
+        );
     }
 
     /// `max_output_tokens: 64` cut a `gemini-3.5-flash-lite` answer after one token: the cap counts the

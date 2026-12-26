@@ -22,7 +22,7 @@ pub mod sse_frames;
 
 use std::time::Instant;
 
-use gateway_core::types::ApiFormat;
+use gateway_core::types::{ApiFormat, CacheTokens};
 
 /// Reassembled reply text kept per response, for scanning and capture.
 pub const TEXT_CAP: usize = 4 * 1024 * 1024;
@@ -63,6 +63,8 @@ impl WallClock {
 pub struct Parsed {
     pub model: Option<String>,
     pub prompt_tokens: Option<u64>,
+    /// The part the provider's prompt cache took in `prompt_tokens`, where the answer says.
+    pub cache: CacheTokens,
     pub gen_tokens: Option<u64>,
     pub tokens_estimated: bool,
     pub ttft_ms: Option<f64>,

@@ -1111,6 +1111,66 @@ async fn a_cloud_post_outside_the_inference_formats_is_scanned_and_recorded() {
 
 /// Cloud targets get identity encoding so the parsers can read the answer; local ones keep the client's
 /// choice. A completed request to a provider carries its real cost and no hypothetical columns.
+/// Haiku 5.5 with a 15,495-token system prompt that the first call writes to the cache and the second reads
+/// from it: at $0.10 for input, $0.125 for a write and $0.01 for a read, the two cost a tenth of a cent and a
+/// hundredth of one. A local server's cached tokens change nothing: its cost column is hypothetical.
+#[tokio::test]
+async fn cached_prompt_tokens_are_charged_at_the_cache_rates_for_a_provider_and_flat_locally() {
+    const CREATION: &str =
+        include_str!("../../../fixtures/anthropic/v1-messages-cache-creation.json");
+    const READ: &str = include_str!("../../../fixtures/anthropic/v1-messages-cache-read.json");
+    const OLLAMA_READ: &str = include_str!("../../../fixtures/ollama/v1-messages-nonstream.json");
+    let answering = |answer: &'static str| {
+        Router::new().route(
+            "/v1/messages",
+            post(move || async move { ([("content-type", "application/json")], answer) }),
+        )
+    };
+    let usd = |per_million: f64| per_million / 1_000_000.0;
+    for (answer, expected) in [
+        (CREATION, usd(11.0 * 0.10 + 15_495.0 * 0.125 + 14.0 * 0.50)),
+        (READ, usd(11.0 * 0.10 + 15_495.0 * 0.01 + 6.0 * 0.50)),
+    ] {
+        let mut proxy = start_proxy(
+            spawn_upstream(answering(answer)).await,
+            Options {
+                backend: Backend::Anthropic,
+                ..Default::default()
+            },
+        );
+        reqwest::Client::new()
+            .post(format!("{}/v1/messages", proxy.url))
+            .body(r#"{"model":"claude-haiku-5-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#)
+            .send()
+            .await
+            .unwrap();
+        let record = next_record(&mut proxy.events).await;
+        assert_eq!(record.prompt_tokens, Some(15_506), "the whole prompt");
+        let cost = record.actual_cost_usd.unwrap();
+        assert!((cost - expected).abs() < 1e-12, "{cost} is not {expected}");
+    }
+
+    let mut local = start_proxy(
+        spawn_upstream(answering(OLLAMA_READ)).await,
+        Options::default(),
+    );
+    reqwest::Client::new()
+        .post(format!("{}/v1/messages", local.url))
+        .body(r#"{"model":"gemma4:12b-mlx","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    let record = next_record(&mut local.events).await;
+    assert_eq!(
+        (record.prompt_tokens, record.gen_tokens),
+        (Some(18), Some(8))
+    );
+    assert_eq!(record.actual_cost_usd, None);
+    let opus = record.hypothetical_cost["claude-opus-5-6"];
+    let flat = usd(18.0 * 4.00 + 8.0 * 20.00);
+    assert!((opus - flat).abs() < 1e-12, "{opus} is not {flat}");
+}
+
 #[tokio::test]
 async fn cloud_targets_get_identity_encoding_and_a_real_cost() {
     use std::sync::Mutex;

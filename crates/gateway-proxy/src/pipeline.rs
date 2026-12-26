@@ -1214,15 +1214,21 @@ impl Finisher {
             (Some(prompt), Some(generated)) if outcome.is_completed() => Some((prompt, generated)),
             _ => None,
         };
-        // Local traffic gets the hypothetical frontier columns; a cloud provider's request cost real money
-        // at that provider's own list price, when its model is in the table.
+        // Local traffic gets the hypothetical frontier columns, flat even where the local server says what
+        // it had cached; a cloud provider's request cost real money at that provider's own list price, its
+        // cached tokens at the cache's rates, when its model is in the table.
         let (hypothetical_cost, actual_cost_usd) = if meta.backend.is_cloud_provider() {
             let actual = counted.and_then(|(prompt, generated)| {
                 let model = model_resolved
                     .as_deref()
                     .or(meta.model_requested.as_deref())?;
                 let (_, price) = st.ctx.pricing().price_for_model(model)?;
-                Some(gateway_core::pricing::hypothetical_cost(prompt, generated, &price).total_usd)
+                Some(gateway_core::pricing::actual_cost(
+                    prompt,
+                    generated,
+                    parsed.cache,
+                    &price,
+                ))
             });
             (Default::default(), actual)
         } else {

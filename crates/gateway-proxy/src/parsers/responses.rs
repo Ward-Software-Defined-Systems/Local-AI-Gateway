@@ -1,12 +1,13 @@
 //! The OpenAI Responses API (`/v1/responses`), served by both backends. Streaming is SSE with typed events
 //! (`event:` line and/or `type` in the data): `response.created` carries the model;
 //! `response.output_text.delta` carries text; `response.output_item.done` ends an item;
-//! `response.completed` (or `response.incomplete`) carries `response.usage.input_tokens/output_tokens`
-//! and `response.status`; `error` and `response.failed` carry refusals. Non-streaming is the response
+//! `response.completed` (or `response.incomplete`) carries `response.usage.input_tokens/output_tokens`,
+//! with the part the prompt cache took in the input under `input_tokens_details`, and `response.status`; `error` and `response.failed` carry refusals. Non-streaming is the response
 //! object itself. Both backends serve it (fixtures under `fixtures/lmstudio` and `fixtures/ollama`);
 //! reasoning arrives as `response.reasoning_text.delta` (LM Studio) or
 //! `response.reasoning_summary_text.delta` (Ollama) and counts as reply text here.
 
+use gateway_core::types::CacheTokens;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -44,6 +45,11 @@ struct ResponseObject {
 struct Usage {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    #[serde(
+        rename = "input_tokens_details",
+        deserialize_with = "super::openai::cache_tokens"
+    )]
+    cache: CacheTokens,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -292,6 +298,7 @@ impl StreamParser for ResponsesParser {
         let parsed = Parsed {
             model: self.model.clone(),
             prompt_tokens: usage.input_tokens,
+            cache: usage.cache,
             gen_tokens: usage.output_tokens.or(Some(self.deltas)),
             tokens_estimated: usage.output_tokens.is_none(),
             stop_reason,
@@ -371,6 +378,36 @@ mod tests {
         assert!(parse_all(Box::new(ResponsesParser::new(true)), b"", 64).is_none());
     }
 
+    /// The usage in OpenAI's prompt caching guide (no capture has it), streamed and as one object: the reads
+    /// and the writes are part of `input_tokens`, and the writes are split by lifetime.
+    #[test]
+    fn the_inputs_breakdown_gives_the_cache_counts_with_both_lifetimes() {
+        let response = r#"{"id":"resp_3","object":"response","model":"gpt-6.3-astra","status":"completed","output":[],"usage":{"input_tokens":12000,"input_tokens_details":{"cached_tokens":4000,"cache_write_tokens":7000,"cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}},"output_tokens":500,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":12500}}"#;
+        let event = format!(
+            "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{response}}}\n\n"
+        );
+        for (streaming, body) in [(false, response), (true, event.as_str())] {
+            let parsed = parse_all(
+                Box::new(ResponsesParser::new(streaming)),
+                body.as_bytes(),
+                64,
+            )
+            .unwrap();
+            assert_eq!(
+                (parsed.prompt_tokens, parsed.gen_tokens),
+                (Some(12_000), Some(500))
+            );
+            assert_eq!(
+                parsed.cache,
+                CacheTokens {
+                    read: Some(4000),
+                    write: Some(7000),
+                    write_long: Some(4000),
+                }
+            );
+        }
+    }
+
     const LMS_STREAM: &[u8] = include_bytes!("../../../../fixtures/lmstudio/v1-responses-sse.txt");
     const LMS_SINGLE: &[u8] =
         include_bytes!("../../../../fixtures/lmstudio/v1-responses-nonstream.json");
@@ -404,6 +441,14 @@ mod tests {
         let s = parse_all(Box::new(ResponsesParser::new(true)), OLLAMA_STREAM, 90).unwrap();
         assert_eq!(s.model.as_deref(), Some("gemma4:12b-mlx"));
         assert_eq!((s.prompt_tokens, s.gen_tokens), (Some(18), Some(16)));
+        assert_eq!(
+            s.cache,
+            CacheTokens {
+                read: Some(17),
+                ..Default::default()
+            },
+            "part of the 18"
+        );
         assert!(!s.tokens_estimated);
         assert_eq!(s.stop_reason.as_deref(), Some("completed"));
         assert_eq!(s.text, OLLAMA_REASONING);

@@ -6,7 +6,8 @@
 //! stream that finishes without usage is recorded with the chunk count as an estimate. The server may also
 //! answer with one `{"error": …}` frame inside the open stream and close.
 
-use serde::Deserialize;
+use gateway_core::types::CacheTokens;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::sse_frames::FrameReader;
@@ -64,6 +65,23 @@ impl Delta {
 struct Usage {
     prompt_tokens: u64,
     completion_tokens: u64,
+    #[serde(rename = "prompt_tokens_details", deserialize_with = "cache_tokens")]
+    cache: CacheTokens,
+}
+
+/// OpenAI's breakdown of a prompt: `prompt_tokens_details` here, `input_tokens_details` in the Responses
+/// API, which alone splits the writes by lifetime. Read loosely, so that a server with an object of its own
+/// by that name costs the cache counts and not the whole usage frame.
+pub(super) fn cache_tokens<'de, D>(deserializer: D) -> Result<CacheTokens, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let details = Value::deserialize(deserializer)?;
+    Ok(CacheTokens {
+        read: details["cached_tokens"].as_u64(),
+        write: details["cache_write_tokens"].as_u64(),
+        write_long: details["cache_write_tokens_details"]["ttl_12h_tokens"].as_u64(),
+    })
 }
 
 /// LM Studio's engine statistics; seconds, as the REST API reports them.
@@ -206,6 +224,7 @@ impl StreamParser for OpenAiParser {
         match self.usage {
             Some(usage) => {
                 parsed.prompt_tokens = Some(usage.prompt_tokens);
+                parsed.cache = usage.cache;
                 parsed.gen_tokens = Some(usage.completion_tokens);
             }
             None => {
@@ -316,6 +335,55 @@ mod tests {
         assert!(gemini.tokens_estimated);
         assert_eq!(gemini.gen_tokens, Some(3), "three choice frames stand in");
         assert_eq!(gemini.text, "Hi! How can I help you today?");
+    }
+
+    /// The shape in OpenAI's reference (no capture has it): both counts are part of `prompt_tokens`. A server
+    /// that sends the object empty, null or in a shape of its own still has its usage read.
+    #[test]
+    fn the_prompts_breakdown_gives_the_cache_counts_and_never_costs_the_usage() {
+        let parse = |details: &str| {
+            let body = format!(
+                r#"{{"model":"gpt-6.3-astra","choices":[{{"message":{{"content":"Hi"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":2006,"completion_tokens":30,"total_tokens":2036{details}}}}}"#
+            );
+            parse_all(
+                Box::new(OpenAiParser::new(Flavor::Chat, false)),
+                body.as_bytes(),
+                4096,
+            )
+            .unwrap()
+        };
+        let cached = parse(
+            r#","prompt_tokens_details":{"audio_tokens":0,"cached_tokens":1920,"cache_write_tokens":64}"#,
+        );
+        assert_eq!(
+            cached.cache,
+            CacheTokens {
+                read: Some(1920),
+                write: Some(64),
+                write_long: None,
+            }
+        );
+        for details in [
+            "",
+            r#","prompt_tokens_details":null"#,
+            r#","prompt_tokens_details":{}"#,
+            r#","prompt_tokens_details":{"cached_tokens":null}"#,
+            r#","prompt_tokens_details":{"cached_tokens":"many","cache_write_tokens_details":7}"#,
+            r#","prompt_tokens_details":[1920]"#,
+            r#","prompt_tokens_details":"none""#,
+        ] {
+            let parsed = parse(details);
+            assert_eq!(parsed.cache, CacheTokens::default(), "{details}");
+            assert_eq!(
+                (parsed.prompt_tokens, parsed.gen_tokens),
+                (Some(2006), Some(30)),
+                "{details}"
+            );
+        }
+        assert_eq!(
+            (cached.prompt_tokens, cached.gen_tokens),
+            (Some(2006), Some(30))
+        );
     }
 
     /// LM Studio 0.4.25: a `/v1/chat/completions` stream carries no usage frame unless the request asks

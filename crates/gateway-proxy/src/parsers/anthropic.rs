@@ -3,10 +3,11 @@
 //! `text_delta` shards; `message_delta` carries `delta.stop_reason` and `usage.output_tokens`;
 //! `message_stop` ends it; an `error` event carries a refusal. Non-streaming is one JSON object with
 //! `content[].text`, `stop_reason` and `usage`. Both backends serve it (fixtures under
-//! `fixtures/lmstudio` and `fixtures/ollama`): Ollama splits the prompt between `input_tokens` and
-//! `cache_read_input_tokens`, so the prompt count is their sum, and streams thinking blocks
-//! (`thinking_delta`), which count as reply text here.
+//! `fixtures/lmstudio` and `fixtures/ollama`). The prompt is split between `input_tokens`,
+//! `cache_read_input_tokens` and `cache_creation_input_tokens`, so the prompt count is their sum; Ollama
+//! splits it too. Ollama streams thinking blocks (`thinking_delta`), which count as reply text here.
 
+use gateway_core::types::CacheTokens;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -51,11 +52,45 @@ struct Usage {
     input_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
+    cache_creation: Option<CacheCreation>,
     output_tokens: Option<u64>,
 }
 
+/// `cache_creation_input_tokens` by lifetime; what was not written for an hour was written for 5 minutes.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq)]
+#[serde(default)]
+struct CacheCreation {
+    ephemeral_1h_input_tokens: Option<u64>,
+}
+
 impl Usage {
-    /// The whole prompt: Ollama reports cached tokens separately from `input_tokens`.
+    /// Takes over what a later report says and keeps the rest. A stream reports twice: `message_delta` has
+    /// the final totals, only `message_start` has the cache writes by lifetime.
+    fn update(&mut self, later: Usage) {
+        *self = Usage {
+            input_tokens: later.input_tokens.or(self.input_tokens),
+            cache_read_input_tokens: later
+                .cache_read_input_tokens
+                .or(self.cache_read_input_tokens),
+            cache_creation_input_tokens: later
+                .cache_creation_input_tokens
+                .or(self.cache_creation_input_tokens),
+            cache_creation: later.cache_creation.or(self.cache_creation),
+            output_tokens: later.output_tokens.or(self.output_tokens),
+        };
+    }
+
+    fn cache(&self) -> CacheTokens {
+        CacheTokens {
+            read: self.cache_read_input_tokens,
+            write: self.cache_creation_input_tokens,
+            write_long: self
+                .cache_creation
+                .and_then(|c| c.ephemeral_1h_input_tokens),
+        }
+    }
+
+    /// The whole prompt: cached tokens are reported beside `input_tokens`, not in it.
     fn prompt_tokens(&self) -> Option<u64> {
         match (
             self.input_tokens,
@@ -85,8 +120,7 @@ pub struct AnthropicParser {
     single: Vec<u8>,
     single_overflow: bool,
     model: Option<String>,
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
+    usage: Usage,
     stop_reason: Option<String>,
     deltas: u64,
     block_stopped: bool,
@@ -103,8 +137,7 @@ impl AnthropicParser {
             single: Vec::new(),
             single_overflow: false,
             model: None,
-            input_tokens: None,
-            output_tokens: None,
+            usage: Usage::default(),
             stop_reason: None,
             deltas: 0,
             block_stopped: false,
@@ -139,7 +172,10 @@ impl AnthropicParser {
                     // `message_start` reports the prompt size; its `output_tokens` is a placeholder (1) until
                     // `message_delta` carries the real count.
                     if let Some(usage) = start.usage {
-                        self.input_tokens = usage.prompt_tokens().or(self.input_tokens);
+                        self.usage.update(Usage {
+                            output_tokens: None,
+                            ..usage
+                        });
                     }
                 }
             }
@@ -161,12 +197,7 @@ impl AnthropicParser {
                     self.stop_reason = Some(reason.clone());
                 }
                 if let Some(usage) = event.usage {
-                    if let Some(out) = usage.output_tokens {
-                        self.output_tokens = Some(out);
-                    }
-                    if let Some(input) = usage.prompt_tokens() {
-                        self.input_tokens = Some(input);
-                    }
+                    self.usage.update(usage);
                 }
             }
             "message" => {
@@ -175,8 +206,7 @@ impl AnthropicParser {
                     self.model.get_or_insert(model.clone());
                 }
                 if let Some(usage) = event.usage {
-                    self.input_tokens = usage.prompt_tokens();
-                    self.output_tokens = usage.output_tokens;
+                    self.usage = usage;
                 }
                 self.stop_reason = event.stop_reason.clone();
                 for block in event.content.unwrap_or_default() {
@@ -233,19 +263,21 @@ impl StreamParser for AnthropicParser {
             let body = std::mem::take(&mut self.single);
             self.take_json(None, &String::from_utf8_lossy(&body));
         }
+        let prompt_tokens = self.usage.prompt_tokens();
         if self.model.is_none()
             && self.deltas == 0
-            && self.input_tokens.is_none()
+            && prompt_tokens.is_none()
             && self.error.is_none()
         {
             return None;
         }
         let (text, text_truncated) = std::mem::take(&mut self.text).into_parts();
-        let estimated = self.output_tokens.is_none();
+        let estimated = self.usage.output_tokens.is_none();
         let parsed = Parsed {
             model: self.model.clone(),
-            prompt_tokens: self.input_tokens,
-            gen_tokens: self.output_tokens.or(Some(self.deltas)),
+            prompt_tokens,
+            cache: self.usage.cache(),
+            gen_tokens: self.usage.output_tokens.or(Some(self.deltas)),
             tokens_estimated: estimated,
             stop_reason: self.stop_reason.clone().or_else(|| {
                 (self.error.is_none() && self.streaming).then(|| "unknown".to_string())
@@ -290,6 +322,55 @@ mod tests {
             assert_eq!(parsed.text, "Hello there");
             assert!(parsed.timings_estimated);
         }
+    }
+
+    /// The counts of the example in Anthropic's prompt caching guide, as a stream reports them:
+    /// `message_start` splits the write by lifetime, `message_delta` repeats the totals without the split. A
+    /// later count replaces an earlier one, and one that is absent or null leaves it standing.
+    #[test]
+    fn cache_writes_keep_the_lifetime_split_that_only_message_start_reports() {
+        let stream = |delta_usage: &str| {
+            format!(
+                "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"model\":\"claude-opus-5-6\",\"usage\":{{\"input_tokens\":2048,\
+                 \"cache_read_input_tokens\":1800,\"cache_creation_input_tokens\":248,\"cache_creation\":{{\"ephemeral_5m_input_tokens\":148,\
+                 \"ephemeral_1h_input_tokens\":100}},\"output_tokens\":1}}}}}}\n\n\
+                 event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{delta_usage}}}\n\n"
+            )
+        };
+        let parse = |delta_usage: &str| {
+            let body = stream(delta_usage);
+            parse_all(Box::new(AnthropicParser::new(true)), body.as_bytes(), 4096).unwrap()
+        };
+        let cache = CacheTokens {
+            read: Some(1800),
+            write: Some(248),
+            write_long: Some(100),
+        };
+        for delta_usage in [
+            r#"{"input_tokens":2048,"cache_creation_input_tokens":248,"cache_read_input_tokens":1800,"output_tokens":503}"#,
+            r#"{"input_tokens":2048,"cache_creation_input_tokens":null,"output_tokens":503}"#,
+            r#"{"output_tokens":503}"#,
+        ] {
+            let parsed = parse(delta_usage);
+            assert_eq!(
+                (parsed.prompt_tokens, parsed.gen_tokens, parsed.cache),
+                (Some(4096), Some(503), cache),
+                "{delta_usage}"
+            );
+        }
+        // A tool that ran on Anthropic's side made the final prompt larger than the first.
+        let parsed = parse(
+            r#"{"input_tokens":2050,"cache_creation_input_tokens":300,"cache_read_input_tokens":4000,"output_tokens":503}"#,
+        );
+        assert_eq!(parsed.prompt_tokens, Some(6350));
+        assert_eq!(
+            parsed.cache,
+            CacheTokens {
+                read: Some(4000),
+                write: Some(300),
+                write_long: Some(100),
+            }
+        );
     }
 
     #[test]
@@ -412,12 +493,29 @@ mod tests {
             (Some(15506), Some(14)),
             "11 input plus 15495 written to the cache"
         );
+        assert_eq!(
+            creation.cache,
+            CacheTokens {
+                read: Some(0),
+                write: Some(15495),
+                write_long: Some(0),
+            },
+            "written for 5 minutes"
+        );
         assert_eq!(creation.text, "Hi there! How can I help you today?");
         let read = parse_all(Box::new(AnthropicParser::new(false)), READ, 64).unwrap();
         assert_eq!(
             (read.prompt_tokens, read.gen_tokens),
             (Some(15506), Some(6)),
             "11 input plus 15495 read from the cache"
+        );
+        assert_eq!(
+            read.cache,
+            CacheTokens {
+                read: Some(15495),
+                write: Some(0),
+                write_long: Some(0),
+            }
         );
         assert_eq!(read.stop_reason.as_deref(), Some("end_turn"));
     }
@@ -457,6 +555,13 @@ mod tests {
             (single.prompt_tokens, single.gen_tokens),
             (Some(18), Some(8)),
             "input_tokens 1 plus cache_read_input_tokens 17"
+        );
+        assert_eq!(
+            single.cache,
+            CacheTokens {
+                read: Some(17),
+                ..Default::default()
+            }
         );
         assert_eq!(single.stop_reason.as_deref(), Some("max_tokens"));
         assert_eq!(single.text, "The user said \"Say");
