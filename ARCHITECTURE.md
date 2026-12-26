@@ -474,7 +474,10 @@ no finding.
   `GET /v1/models` answer is gateway-generated and not recorded (`RequestRecord.backend` is not optional).
 - A Gemini stream without `alt=sse` is parsed once the array is complete, so its figures arrive at the end.
 - WebSocket upgrades to cloud providers are refused on every listener (Gemini Live, OpenAI Realtime).
-- Real spend is flat list price: cache discounts and tiers are not applied, Ollama `:cloud` has no price.
+- Real spend is flat list price: cache discounts and tiers are not applied (the parsers count cached tokens
+  into the prompt and do not keep the split), Ollama `:cloud` has no price. A version without a row in
+  `pricing.toml` takes the rate of the longest key that prefixes its id, an older model's, so a new model
+  needs its row when it comes out.
 - Schema v2 rows name the cloud providers and v3 adds the job columns and Higgsfield's rows; an older
   build fails whole page queries on a backend or a format it does not know (`rows.rs` parses both
   strictly), so the database file must not be shared with or downgraded to one.

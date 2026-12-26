@@ -205,6 +205,10 @@ mod tests {
             ("claude-opus-5", 5.00, 25.00),
             ("claude-opus-4-8", 5.00, 25.00),
             ("gemini-3-1-pro", 2.00, 12.00),
+            ("claude-fable-5-2", 8.00, 40.00),
+            ("claude-opus-5-6", 4.00, 20.00),
+            ("gpt-6-3-astra", 8.00, 40.00),
+            ("gemini-4-carbon", 4.00, 20.00),
         ] {
             let p = table.get(key).unwrap();
             assert_eq!(
@@ -276,6 +280,15 @@ mod tests {
             ("gpt-5-mini-2026-01-01", "gpt-5-mini"),
             ("o3-mini", "o3-mini"),
             ("text-embedding-3-small", "text-embedding-3-small"),
+            // A version is a model of its own. Each has a row, or it would take an older one's rate.
+            ("claude-fable-5-2", "claude-fable-5-2"),
+            ("claude-opus-5-6-20261201", "claude-opus-5-6"),
+            ("gpt-6.3-astra", "gpt-6-3-astra"),
+            ("gpt-5.6-cyber", "gpt-5-6-cyber"),
+            ("gemini-4-carbon", "gemini-4-carbon"),
+            // So have the speech models, whose output is audio at a rate of its own.
+            ("gemini-3.8-flash-tts", "gemini-3-8-flash-tts"),
+            ("gemini-2.5-pro-preview-tts", "gemini-2-5-pro-preview-tts"),
         ] {
             let (found, price) = table
                 .price_for_model(model)
