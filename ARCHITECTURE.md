@@ -394,7 +394,7 @@ before the answer (Google's prompt count rises on the final frame; the last fram
 `content` and no candidate count, since Google omits zero counts: the parser then takes `totalTokenCount`
 minus `promptTokenCount`. Fable 5.1 chose not to think on either prompt it was given, so its streams were
 plain and were not kept. There is no OpenAI capture: the OpenAI shapes are covered by the other four
-servers.
+servers. The Responses API itself has been used through the gateway (December 2026).
 
 `fixtures/gemini/interactions-*` were captured on 2026-10-25 through the scratch unified listener's `/gemini/`
 prefix with a throwaway key, for the Interactions API (`POST /v1beta/interactions`,
