@@ -9,9 +9,9 @@ use super::read::{self, FindingFilter, RequestFilter, SeriesMetric, SeriesQuery}
 use super::retention::RetentionPolicy;
 use super::{JobUpdate, open, open_writer_connection, rows, temp_db_path};
 use crate::types::{
-    Alert, AlertKind, ApiFormat, Backend, BackendGroup, Body, Direction, DlpAction, FailureSource,
-    Finding, FindingCategory, HardwareSample, ModelInfo, ModelState, Outcome, ProcStats,
-    RequestKind, RequestRecord, Severity,
+    Alert, AlertKind, ApiFormat, Backend, BackendGroup, Body, CacheTokens, Direction, DlpAction,
+    FailureSource, Finding, FindingCategory, HardwareSample, ModelInfo, ModelState, Outcome,
+    ProcStats, RequestKind, RequestRecord, Severity,
 };
 
 const PROMPT: &str = r#"{"messages":[{"role":"user","content":"my key is AKIAIOSFODNN7EXAMPLE"}]}"#;
@@ -52,6 +52,11 @@ fn record(
         outcome,
         error_summary: None,
         prompt_tokens: Some(11),
+        cache: CacheTokens {
+            read: Some(6),
+            write: Some(3),
+            write_long: Some(1),
+        },
         gen_tokens: Some(5),
         tokens_estimated: false,
         ttft_ms: Some(300.0),
@@ -152,6 +157,11 @@ async fn cloud_spend_and_group_scopes_separate_the_providers_from_the_local_serv
     assert_eq!(anthropic.unpriced, 1);
     assert_eq!(anthropic.spend_usd, 0.25);
     assert_eq!(anthropic.prompt_tokens, 22);
+    assert_eq!(
+        (anthropic.cache_read_tokens, anthropic.cache_write_tokens),
+        (12, 6),
+        "of the 22"
+    );
     let gemini_row = &spend[1];
     assert_eq!(gemini_row.backend, Backend::Gemini);
     assert_eq!(gemini_row.requests, 1, "failed requests do not count");
@@ -247,6 +257,38 @@ async fn the_routing_decision_and_real_cost_round_trip() {
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].record.routed_by.as_deref(), Some("alias"));
     assert_eq!(page.items[0].record.actual_cost_usd, Some(0.0123));
+    assert_eq!(page.items[0].record.cache, rec.cache);
+}
+
+/// The dashboard and API clients read a record as one flat object, and one written before the counts were
+/// kept still reads.
+#[test]
+fn a_records_json_has_the_cache_counts_beside_the_other_tokens() {
+    let rec = record(
+        1,
+        Backend::Anthropic,
+        ApiFormat::AnthropicMessages,
+        Outcome::Completed,
+        10,
+    );
+    let mut json = serde_json::to_value(&rec).unwrap();
+    for (key, count) in [
+        ("prompt_tokens", 11),
+        ("cache_read_tokens", 6),
+        ("cache_write_tokens", 3),
+        ("cache_write_long_tokens", 1),
+        ("gen_tokens", 5),
+    ] {
+        assert_eq!(json[key], count, "{key}");
+    }
+    assert_eq!(
+        serde_json::from_value::<RequestRecord>(json.clone()).unwrap(),
+        rec
+    );
+    let object = json.as_object_mut().unwrap();
+    object.retain(|key, _| !key.starts_with("cache_"));
+    let old = serde_json::from_value::<RequestRecord>(json).unwrap();
+    assert_eq!(old.cache, CacheTokens::default());
 }
 
 /// A Higgsfield submission as the pipeline records it: a generation whose model is its endpoint and whose
@@ -265,6 +307,7 @@ fn higgsfield_submission(session_id: i64, job: &str, ended_ago_ms: i64) -> Reque
     rec.model_requested = Some("z-image/turbo".into());
     rec.model_resolved = Some("z-image/turbo".into());
     rec.prompt_tokens = None;
+    rec.cache = CacheTokens::default();
     rec.gen_tokens = None;
     rec.tokens_per_sec = None;
     rec.ttft_ms = None;

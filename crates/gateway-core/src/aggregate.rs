@@ -252,6 +252,7 @@ mod tests {
             outcome: Outcome::Completed,
             error_summary: None,
             prompt_tokens: Some(prompt),
+            cache: Default::default(),
             gen_tokens: Some(gen_n),
             tokens_estimated: false,
             ttft_ms: Some(500.0),

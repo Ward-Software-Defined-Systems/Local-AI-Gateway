@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { useBody, useRequestDetail } from '../../api/hooks'
-import { BACKEND_NAMES, type RequestDetail as Detail } from '../../api/types'
+import { BACKEND_NAMES, type RequestDetail as Detail, type RequestRecord } from '../../api/types'
 import { copyAsCurl } from '../../lib/curl'
 import { formatBytes, formatInt, formatMs, formatSeconds, formatTps, formatUsd } from '../../lib/format'
 import { isJobRow, jobCostNote, jobState } from '../../lib/job'
@@ -18,6 +18,15 @@ function rejectedText(input: number | null, context: number | null): string {
   if (input !== null) parts.push(`input ${input} tokens`)
   if (context !== null) parts.push(`context ${context}`)
   return parts.length ? `rejected (${parts.join(', ')})` : 'rejected (prompt longer than the loaded context)'
+}
+
+/** ` (36,000 read from cache, 1,200 written to cache)`: the part a provider's cache took in the prompt, if any. */
+function cacheText(r: RequestRecord): string {
+  const parts: string[] = []
+  if (r.cache_read_tokens) parts.push(`${formatInt(r.cache_read_tokens)} read from cache`)
+  if (r.cache_write_tokens) parts.push(`${formatInt(r.cache_write_tokens)} written to cache`)
+  if (r.cache_write_long_tokens) parts.push(`${formatInt(r.cache_write_long_tokens)} of them for the longer lifetime`)
+  return parts.length ? ` (${parts.join(', ')})` : ''
 }
 
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
@@ -86,7 +95,7 @@ function Overview({ detail }: { detail: Detail }) {
       {!job && (
         <Row label="tokens">
           {r.tokens_estimated ? '~' : ''}
-          {formatInt(r.prompt_tokens)} prompt / {r.tokens_estimated ? '~' : ''}
+          {formatInt(r.prompt_tokens)} prompt{cacheText(r)} / {r.tokens_estimated ? '~' : ''}
           {formatInt(r.gen_tokens)} generated
           {r.stop_reason ? ` · stop ${r.stop_reason}` : ''}
         </Row>

@@ -165,6 +165,7 @@ mod tests {
             outcome,
             error_summary: Some("too many requests".into()),
             prompt_tokens: Some(12),
+            cache: Default::default(),
             gen_tokens: Some(88),
             tokens_estimated: true,
             ttft_ms: Some(300.0),

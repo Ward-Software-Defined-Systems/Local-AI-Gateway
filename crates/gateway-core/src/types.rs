@@ -668,6 +668,11 @@ pub struct RequestRecord {
     /// The backend's error message for a failed request, cut to a line; never a prompt.
     pub error_summary: Option<String>,
     pub prompt_tokens: Option<u64>,
+    /// The part of the prompt a provider's cache took part in, which `actual_cost_usd` charges at rates of
+    /// its own; `cache_read_tokens` and the two beside it in the JSON. A record from before schema v4 has
+    /// none, and its cost is the flat one.
+    #[serde(flatten)]
+    pub cache: CacheTokens,
     pub gen_tokens: Option<u64>,
     pub tokens_estimated: bool,
     pub ttft_ms: Option<f64>,
@@ -687,10 +692,10 @@ pub struct RequestRecord {
     pub max_severity: Option<Severity>,
     /// Frontier model key → total USD at the prices in force when the record was written.
     pub hypothetical_cost: BTreeMap<String, f64>,
-    /// What a completed request to a cloud provider cost at that provider's list price, when the model is
-    /// priced and both token counts are known. Local requests have none. A Higgsfield generation has no
-    /// tokens: its cost is what Higgsfield's estimate endpoint said the request costs, set after the
-    /// record is written, and zero once the job ends without being charged.
+    /// What a completed request to a cloud provider cost at that provider's list price, cached prompt tokens
+    /// at its cache rates, when the model is priced and both token counts are known. Local requests have
+    /// none. A Higgsfield generation has no tokens: its cost is what Higgsfield's estimate endpoint said the
+    /// request costs, set after the record is written, and zero once the job ends without being charged.
     pub actual_cost_usd: Option<f64>,
     /// How the backend was chosen: `listener` on a per-backend listener, otherwise the unified listener's
     /// reason (`alias`, `model_list`, `provider_prefix`, `route`, `model_pattern`, `header`, `default`,

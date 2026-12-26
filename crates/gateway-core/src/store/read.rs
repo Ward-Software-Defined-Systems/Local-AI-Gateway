@@ -820,8 +820,13 @@ pub struct SpendRow {
     pub backend: Backend,
     pub requests: u64,
     pub prompt_tokens: u64,
+    /// The prompt tokens the provider read from its cache, and those it wrote to it. Requests from before
+    /// schema v4 say nothing of either and count none.
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
     pub gen_tokens: u64,
-    /// At the provider's list price, flat rates; `unpriced` requests contribute nothing.
+    /// At the provider's list price, cached tokens at its cache rates; `unpriced` requests contribute
+    /// nothing.
     pub spend_usd: f64,
     /// Completed requests whose model has no rate in the pricing table.
     pub unpriced: u64,
@@ -833,8 +838,9 @@ pub fn cloud_spend(
     to: DateTime<Utc>,
 ) -> Result<Vec<SpendRow>> {
     let sql = format!(
-        "SELECT backend, COUNT(*), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(gen_tokens), 0), \
-         COALESCE(SUM(actual_cost_usd), 0.0), SUM(CASE WHEN actual_cost_usd IS NULL THEN 1 ELSE 0 END) \
+        "SELECT backend, COUNT(*), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(cache_read_tokens), 0), \
+         COALESCE(SUM(cache_write_tokens), 0), COALESCE(SUM(gen_tokens), 0), COALESCE(SUM(actual_cost_usd), 0.0), \
+         SUM(CASE WHEN actual_cost_usd IS NULL THEN 1 ELSE 0 END) \
          FROM request_records WHERE kind = 'http' AND api_format NOT IN ('passthrough', 'cloud_passthrough') \
          AND outcome = 'completed' AND backend IN ({}) AND started_at >= ?1 AND started_at < ?2 \
          GROUP BY backend ORDER BY backend",
@@ -843,30 +849,24 @@ pub fn cloud_spend(
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt
         .query_map(params![ms(from), ms(to)], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, f64>(4)?,
-                r.get::<_, i64>(5)?,
-            ))
+            let count = |n: usize| r.get::<_, i64>(n).map(|v| v.max(0) as u64);
+            let Ok(backend) = r.get::<_, String>(0)?.parse() else {
+                return Ok(None);
+            };
+            Ok(Some(SpendRow {
+                backend,
+                requests: count(1)?,
+                prompt_tokens: count(2)?,
+                cache_read_tokens: count(3)?,
+                cache_write_tokens: count(4)?,
+                gen_tokens: count(5)?,
+                spend_usd: r.get(6)?,
+                unpriced: count(7)?,
+            }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()
         .context("cloud spend")?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(backend, requests, prompt, generated, usd, unpriced)| {
-            Some(SpendRow {
-                backend: backend.parse().ok()?,
-                requests: requests.max(0) as u64,
-                prompt_tokens: prompt.max(0) as u64,
-                gen_tokens: generated.max(0) as u64,
-                spend_usd: usd,
-                unpriced: unpriced.max(0) as u64,
-            })
-        })
-        .collect())
+    Ok(rows.into_iter().flatten().collect())
 }
 
 // ---------------------------------------------------------------------------------------------------------

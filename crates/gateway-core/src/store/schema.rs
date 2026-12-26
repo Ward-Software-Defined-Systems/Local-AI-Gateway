@@ -217,10 +217,19 @@ ALTER TABLE request_records ADD COLUMN job_pending INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_req_job ON request_records(backend, job_id) WHERE job_id IS NOT NULL;
 "#;
 
-/// Every version in order. A new version is a new entry; existing entries are frozen.
-pub const MIGRATIONS: &[(u32, &str)] = &[(1, V1), (2, V2), (3, V3)];
+/// v4: the part a provider's cache took in a prompt. Those tokens are charged at rates of their own, so
+/// without them a stored cost can be neither checked nor worked out again. NULL where the answer did not
+/// say, and on every row from before: its cost is the prompt's at the input rate.
+const V4: &str = r#"
+ALTER TABLE request_records ADD COLUMN cache_read_tokens INTEGER;
+ALTER TABLE request_records ADD COLUMN cache_write_tokens INTEGER;
+ALTER TABLE request_records ADD COLUMN cache_write_long_tokens INTEGER;
+"#;
 
-pub const CURRENT_VERSION: u32 = 3;
+/// Every version in order. A new version is a new entry; existing entries are frozen.
+pub const MIGRATIONS: &[(u32, &str)] = &[(1, V1), (2, V2), (3, V3), (4, V4)];
+
+pub const CURRENT_VERSION: u32 = 4;
 
 /// Per-connection pragmas. `auto_vacuum` only takes effect on a database that has no tables yet, which
 /// is exactly the first open; later it is a no-op. The pragmas run outside any transaction, as
@@ -445,6 +454,58 @@ mod tests {
         assert!(!record.job_pending);
         assert_eq!(record.actual_cost_usd, Some(0.07));
         assert_eq!(record.routed_by.as_deref(), Some("prefix"));
+    }
+
+    /// A file from before the cache counts (v3) gains their columns; its rows keep the cost they were written
+    /// with and say nothing of a cache. The file stays writable for the build that made it, which names its
+    /// columns.
+    #[test]
+    fn a_v3_file_migrates_to_v4_and_old_rows_keep_their_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = Connection::open(temp_db_path(&dir)).unwrap();
+        configure(&conn).unwrap();
+        for sql in [V1, V2, V3] {
+            conn.execute_batch(sql).unwrap();
+        }
+        let insert = |conn: &Connection, id: &str| {
+            conn.execute(
+                "INSERT INTO request_records (id, session_id, backend, listener, kind, client_ip, method, path, api_format,
+                    streamed, is_cloud, started_at, ended_at, outcome, total_ms, request_bytes, response_bytes,
+                    request_headers, response_headers, prompt_tokens, gen_tokens, actual_cost_usd, job_pending)
+                 VALUES (?1, 1, 'anthropic', 'l', 'http', 'c', 'POST', '/v1/messages', 'anthropic_messages', 1, 1, 1, 2,
+                    'completed', 1.0, 0, 0, '[]', '[]', 15506, 6, 0.0015536, 0)",
+                [id],
+            )
+            .unwrap();
+        };
+        conn.execute_batch(
+            "INSERT INTO schema_version (version, applied_at) VALUES (1, 0), (2, 0), (3, 0);
+             INSERT INTO sessions (id, started_at, app_version) VALUES (1, 0, '0.2.0');",
+        )
+        .unwrap();
+        insert(&conn, "018f6b0c-0000-7000-8000-000000000001");
+        assert!(!has_column(&conn, "request_records", "cache_read_tokens"));
+        assert_eq!(current_version(&conn).unwrap(), 3);
+        migrate(&mut conn).unwrap();
+        assert_eq!(versions(&conn), all_versions());
+        insert(&conn, "018f6b0c-0000-7000-8000-000000000002");
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {} FROM request_records",
+                crate::store::rows::RECORD_COLUMNS
+            ))
+            .unwrap();
+        let records: Vec<_> = stmt
+            .query_map([], |row| crate::store::rows::map_record(row, true))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(records.len(), 2);
+        for record in records {
+            assert_eq!(record.cache, crate::types::CacheTokens::default());
+            assert_eq!(record.prompt_tokens, Some(15_506));
+            assert_eq!(record.actual_cost_usd, Some(0.0015536));
+        }
     }
 
     #[test]

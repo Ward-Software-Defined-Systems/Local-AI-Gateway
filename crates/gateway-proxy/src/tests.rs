@@ -1127,9 +1127,17 @@ async fn cached_prompt_tokens_are_charged_at_the_cache_rates_for_a_provider_and_
         )
     };
     let usd = |per_million: f64| per_million / 1_000_000.0;
-    for (answer, expected) in [
-        (CREATION, usd(11.0 * 0.10 + 15_495.0 * 0.125 + 14.0 * 0.50)),
-        (READ, usd(11.0 * 0.10 + 15_495.0 * 0.01 + 6.0 * 0.50)),
+    for (answer, (read, written), expected) in [
+        (
+            CREATION,
+            (0, 15_495),
+            usd(11.0 * 0.10 + 15_495.0 * 0.125 + 14.0 * 0.50),
+        ),
+        (
+            READ,
+            (15_495, 0),
+            usd(11.0 * 0.10 + 15_495.0 * 0.01 + 6.0 * 0.50),
+        ),
     ] {
         let mut proxy = start_proxy(
             spawn_upstream(answering(answer)).await,
@@ -1146,6 +1154,11 @@ async fn cached_prompt_tokens_are_charged_at_the_cache_rates_for_a_provider_and_
             .unwrap();
         let record = next_record(&mut proxy.events).await;
         assert_eq!(record.prompt_tokens, Some(15_506), "the whole prompt");
+        assert_eq!(
+            (record.cache.read, record.cache.write),
+            (Some(read), Some(written)),
+            "and the part the cache took in it"
+        );
         let cost = record.actual_cost_usd.unwrap();
         assert!((cost - expected).abs() < 1e-12, "{cost} is not {expected}");
     }

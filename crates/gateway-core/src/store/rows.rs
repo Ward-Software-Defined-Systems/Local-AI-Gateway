@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use super::writer::JobUpdate;
 use crate::types::{
-    Alert, Backend, Body, Direction, FailureSource, Finding, HardwareSample, ModelInfo, Outcome,
-    RequestKind, RequestRecord, Severity,
+    Alert, Backend, Body, CacheTokens, Direction, FailureSource, Finding, HardwareSample,
+    ModelInfo, Outcome, RequestKind, RequestRecord, Severity,
 };
 
 pub fn ms(at: DateTime<Utc>) -> i64 {
@@ -111,14 +111,15 @@ pub const SUMMARY_COLUMNS: &str = "id, session_id, backend, listener, kind, clie
      api_format, streamed, model_requested, model_resolved, is_cloud, started_at, first_byte_at, ended_at, status, outcome, \
      failure_source, rejected_input_tokens, rejected_context_length, blocked_rule_id, error_summary, prompt_tokens, gen_tokens, \
      tokens_estimated, ttft_ms, total_ms, tokens_per_sec, timings_estimated, stop_reason, request_bytes, response_bytes, \
-     finding_count, max_severity, hypothetical_cost, actual_cost_usd, routed_by, job_id, job_pending";
+     finding_count, max_severity, hypothetical_cost, actual_cost_usd, routed_by, job_id, job_pending, \
+     cache_read_tokens, cache_write_tokens, cache_write_long_tokens";
 
 pub const RECORD_COLUMNS: &str = "id, session_id, backend, listener, kind, client_ip, user_agent, client_request_id, method, path, query, \
      api_format, streamed, model_requested, model_resolved, is_cloud, started_at, first_byte_at, ended_at, status, outcome, \
      failure_source, rejected_input_tokens, rejected_context_length, blocked_rule_id, error_summary, prompt_tokens, gen_tokens, \
      tokens_estimated, ttft_ms, total_ms, tokens_per_sec, timings_estimated, stop_reason, request_bytes, response_bytes, \
-     finding_count, max_severity, hypothetical_cost, actual_cost_usd, routed_by, job_id, job_pending, request_headers, \
-     response_headers, chunk_timeline";
+     finding_count, max_severity, hypothetical_cost, actual_cost_usd, routed_by, job_id, job_pending, \
+     cache_read_tokens, cache_write_tokens, cache_write_long_tokens, request_headers, response_headers, chunk_timeline";
 
 pub fn insert_request(conn: &Connection, r: &RequestRecord) -> Result<()> {
     let o = outcome_columns(&r.outcome);
@@ -129,9 +130,10 @@ pub fn insert_request(conn: &Connection, r: &RequestRecord) -> Result<()> {
             failure_source, rejected_input_tokens, rejected_context_length, blocked_rule_id, error_summary, prompt_tokens, gen_tokens,
             tokens_estimated, ttft_ms, total_ms, tokens_per_sec, timings_estimated, stop_reason, request_bytes, response_bytes,
             request_headers, response_headers, chunk_timeline, finding_count, max_severity, hypothetical_cost,
-            actual_cost_usd, routed_by, job_id, job_pending
+            actual_cost_usd, routed_by, job_id, job_pending, cache_read_tokens, cache_write_tokens, cache_write_long_tokens
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
-                   ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46)",
+                   ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46,
+                   ?47, ?48, ?49)",
     )?
     .execute(params![
         r.id.to_string(),
@@ -180,6 +182,9 @@ pub fn insert_request(conn: &Connection, r: &RequestRecord) -> Result<()> {
         r.routed_by,
         r.job_id,
         r.job_pending,
+        r.cache.read.map(|v| v as i64),
+        r.cache.write.map(|v| v as i64),
+        r.cache.write_long.map(|v| v as i64),
     ])
     .context("insert request_records")?;
     Ok(())
@@ -197,9 +202,9 @@ pub fn map_record(row: &Row<'_>, with_heavy: bool) -> rusqlite::Result<RequestRe
     let outcome: String = row.get(20)?;
     let cost: Option<String> = row.get(38)?;
     let (request_headers, response_headers, chunk_timeline) = if with_heavy {
-        let rh: String = row.get(43)?;
-        let sh: String = row.get(44)?;
-        let tl: Option<String> = row.get(45)?;
+        let rh: String = row.get(46)?;
+        let sh: String = row.get(47)?;
+        let tl: Option<String> = row.get(48)?;
         (
             serde_json::from_str(&rh).unwrap_or_default(),
             serde_json::from_str(&sh).unwrap_or_default(),
@@ -243,6 +248,11 @@ pub fn map_record(row: &Row<'_>, with_heavy: bool) -> rusqlite::Result<RequestRe
         .map_err(fail)?,
         error_summary: row.get(25)?,
         prompt_tokens: u64_from(row.get(26)?),
+        cache: CacheTokens {
+            read: u64_from(row.get(43)?),
+            write: u64_from(row.get(44)?),
+            write_long: u64_from(row.get(45)?),
+        },
         gen_tokens: u64_from(row.get(27)?),
         tokens_estimated: row.get(28)?,
         ttft_ms: row.get(29)?,

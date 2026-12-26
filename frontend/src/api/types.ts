@@ -55,6 +55,11 @@ export interface RequestRecord {
   outcome: Outcome
   error_summary: string | null
   prompt_tokens: number | null
+  /** The part of the prompt the provider read from its cache, and the part it wrote to it; null when its answer did not say, and on older records. */
+  cache_read_tokens: number | null
+  cache_write_tokens: number | null
+  /** The part of `cache_write_tokens` kept for the longer lifetime (Anthropic 1 hour, OpenAI 12 hours), at a higher rate. */
+  cache_write_long_tokens: number | null
   gen_tokens: number | null
   tokens_estimated: boolean
   ttft_ms: number | null
@@ -293,6 +298,9 @@ export interface SpendRow {
   backend: Backend
   requests: number
   prompt_tokens: number
+  /** Of the prompt tokens: read from the provider's cache, and written to it. */
+  cache_read_tokens: number
+  cache_write_tokens: number
   gen_tokens: number
   spend_usd: number
   /** Completed requests whose model has no rate in the pricing table. */
