@@ -9,14 +9,15 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-/// The cost table's columns, in display order.
+/// The cost table's columns, in display order: the two top current models of each provider. A record keeps
+/// the columns of the day it was written.
 pub const FRONTIER_MODELS: &[&str] = &[
-    "claude-fable-5-1",
-    "claude-fable-5",
-    "claude-opus-5-5",
-    "claude-opus-5",
-    "claude-opus-4-8",
-    "gemini-3-1-pro",
+    "claude-fable-5-2",
+    "claude-opus-5-6",
+    "gpt-6-3-astra",
+    "gpt-6-2-sol",
+    "gemini-4-carbon",
+    "gemini-4-neon",
 ];
 
 const BAKED_PRICING: &str = include_str!("../../../pricing.toml");
@@ -199,16 +200,17 @@ mod tests {
     fn defaults_match_pricing_toml() {
         let table = PricingTable::baked();
         for (key, input, output) in [
-            ("claude-fable-5-1", 10.00, 50.00),
-            ("claude-fable-5", 10.00, 50.00),
-            ("claude-opus-5-5", 4.00, 20.00),
-            ("claude-opus-5", 5.00, 25.00),
-            ("claude-opus-4-8", 5.00, 25.00),
-            ("gemini-3-1-pro", 2.00, 12.00),
             ("claude-fable-5-2", 8.00, 40.00),
             ("claude-opus-5-6", 4.00, 20.00),
             ("gpt-6-3-astra", 8.00, 40.00),
+            ("gpt-6-2-sol", 2.00, 10.00),
             ("gemini-4-carbon", 4.00, 20.00),
+            ("gemini-4-neon", 3.00, 15.00),
+            // Older models still in use.
+            ("claude-fable-5-1", 10.00, 50.00),
+            ("claude-opus-5", 5.00, 25.00),
+            ("claude-opus-4-8", 5.00, 25.00),
+            ("gemini-3-1-pro", 2.00, 12.00),
         ] {
             let p = table.get(key).unwrap();
             assert_eq!(
@@ -230,10 +232,10 @@ mod tests {
         assert_eq!(cost.total_usd, 30.00);
         let costs = table.costs(1_000_000, 1_000_000);
         assert_eq!(costs.len(), FRONTIER_MODELS.len());
-        assert_eq!(costs["gemini-3-1-pro"].total_usd, 14.00);
+        assert_eq!(costs["gemini-4-carbon"].total_usd, 24.00);
         assert_eq!(
-            table.totals(1_000_000, 1_000_000)["claude-fable-5-1"],
-            60.00
+            table.totals(1_000_000, 1_000_000)["claude-fable-5-2"],
+            48.00
         );
     }
 

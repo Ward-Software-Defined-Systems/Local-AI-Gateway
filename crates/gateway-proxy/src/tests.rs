@@ -208,7 +208,7 @@ async fn proxies_and_records_an_ollama_stream_over_real_sockets() {
     );
     assert!(record.streamed);
     assert!(!record.chunk_timeline.is_empty());
-    assert!(record.hypothetical_cost.contains_key("claude-fable-5-1"));
+    assert!(record.hypothetical_cost.contains_key("claude-fable-5-2"));
     assert_eq!(record.status, Some(200));
     assert_eq!(proxy.ctx.inflight_count(), 0);
 }
@@ -1213,7 +1213,7 @@ async fn cloud_targets_get_identity_encoding_and_a_real_cost() {
     let record = next_record(&mut local.events).await;
     assert!(!record.is_cloud);
     assert_eq!(record.actual_cost_usd, None);
-    assert!(record.hypothetical_cost.contains_key("claude-fable-5-1"));
+    assert!(record.hypothetical_cost.contains_key("claude-fable-5-2"));
     assert_eq!(
         seen.lock().unwrap()[1].as_deref(),
         Some("gzip, br"),
