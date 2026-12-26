@@ -124,11 +124,38 @@ refused with 400 because the tunnel cannot scan what it copies; and the request 
 HTTP client, which refuses to follow redirects (reqwest would carry `x-api-key` and `x-goog-api-key` to the
 new host), so a 3xx is passed to the client and recorded as a failure. A completed request to a provider gets
 `actual_cost_usd` from `pricing.toml` by the model id (`PricingTable::price_for_model`: lower-case, `.`→`-`,
-longest key at a `-`/`:`/`@`/end boundary) and no hypothetical columns; a Higgsfield generation has no
-tokens and gets its cost from Higgsfield's own estimate (next section). Local targets accept every format
+longest key at a `-`/`:`/`@`/end boundary) and no hypothetical columns, its cached prompt tokens at the
+row's cache rates ("What a cached token costs", below); a Higgsfield generation has no tokens and gets its
+cost from Higgsfield's own estimate (next section). Local targets accept every format
 and header, as before. A backend the listener does not reach (disabled) is refused with 503
 `backend_disabled`. Gateway errors to a provider's clients outside the inference formats take that
 provider's own error shape.
+
+### What a cached token costs
+
+A provider charges a prompt token it read from its cache a fraction of the input rate, and Anthropic and
+OpenAI charge one written to it more than the input rate. An agent sends the same long prompt over and over,
+so most of its prompt tokens are cached ones and the flat rate would be several times the bill. Each parser
+therefore fills `Parsed.cache` (`CacheTokens`: read, written, and the part of the written kept for the longer
+lifetime) beside `prompt_tokens`, which stays the whole prompt in every format:
+
+| Format | Read | Written | In the prompt count it reports |
+|---|---|---|---|
+| Anthropic Messages | `cache_read_input_tokens` | `cache_creation_input_tokens`; the 1-hour part is `cache_creation.ephemeral_1h_input_tokens`, which a stream sends in `message_start` only | no: the parser adds both |
+| OpenAI chat and completions | `prompt_tokens_details.cached_tokens` | `….cache_write_tokens` | yes |
+| OpenAI Responses | `input_tokens_details.cached_tokens` | `….cache_write_tokens`; the 12-hour part is `….cache_write_tokens_details.ttl_12h_tokens` | yes |
+| Gemini | `cachedContentTokenCount` | not reported | yes |
+| Gemini Interactions | `total_cached_tokens` | not reported | yes |
+
+`pricing::actual_cost` splits the prompt with them and charges each part at the row's `cache_per_mtok_usd`
+(whole rates, not surcharges; a missing `read` or `write` is the input rate, a missing `write_long` the
+`write` rate). Counts that add up to more than the prompt are cut to it. The three counts are stored with the
+record, so a cost can be checked later. Local traffic keeps the flat hypothetical cost: what a provider's
+cache would have held of it is not known.
+
+Seen in real answers so far: both Anthropic counts (a capture of each), the Responses read count (Ollama's
+captures report one) and `cachedContentTokenCount` (recorded traffic replayed through the parsers). The
+others, OpenAI's write counts among them, are tested on the shapes in the providers' API references.
 
 ## Higgsfield: requests that answer later
 
@@ -361,8 +388,8 @@ they settled: LM Studio sends a usage frame on
 (hence `rewrite_include_usage`, which now covers `LmStudioNative` too), puts `usage` on the last frame of
 completion streams unasked, carries engine `stats` only on non-streaming `/api/v0` objects, and reports zero
 prompt tokens for embeddings. Ollama splits an Anthropic prompt between `input_tokens` and
-`cache_read_input_tokens` (the parser sums them), streams thinking as `thinking_delta` / `thinking` /
-`response.reasoning_summary_text.delta`, and sends no usage on `/v1/completions` streams. Reasoning text from
+`cache_read_input_tokens` (the parser sums them into the prompt), streams thinking as `thinking_delta` /
+`thinking` / `response.reasoning_summary_text.delta`, and sends no usage on `/v1/completions` streams. Reasoning text from
 every format is part of the reassembled reply, so DLP sees it. An oversized prompt is refused by LM Studio 0.4.25
 with the "tokens to keep from the initial prompt" wording and no numbers: 400 on `/v1/chat/completions`,
 `/v1/completions` and `/api/v0/chat/completions`, 500 on `/v1/messages` and `/v1/responses`, and an
@@ -474,13 +501,19 @@ no finding.
   `GET /v1/models` answer is gateway-generated and not recorded (`RequestRecord.backend` is not optional).
 - A Gemini stream without `alt=sse` is parsed once the array is complete, so its figures arrive at the end.
 - WebSocket upgrades to cloud providers are refused on every listener (Gemini Live, OpenAI Realtime).
-- Real spend is flat list price: cache discounts and tiers are not applied (the parsers count cached tokens
-  into the prompt and do not keep the split), Ollama `:cloud` has no price. A version without a row in
+- Real spend is the standard tier's list price: long-context thresholds and the priority, fast and flex
+  tiers are not applied, though a request or its answer often names the tier (`service_tier`, `speed`). A
+  batch job is passthrough and has no cost, and Ollama `:cloud` has no price. A version without a row in
   `pricing.toml` takes the rate of the longest key that prefixes its id, an older model's, so a new model
   needs its row when it comes out.
-- Schema v2 rows name the cloud providers and v3 adds the job columns and Higgsfield's rows; an older
-  build fails whole page queries on a backend or a format it does not know (`rows.rs` parses both
-  strictly), so the database file must not be shared with or downgraded to one.
+- A cached token that the answer does not report is charged as input. Google charges for writing to the
+  Gemini 4 models' cache from 2027-01-12, and its API reference names no count for that yet. Whether its
+  OpenAI-compatible endpoint reports cached tokens has not been seen. The storage fee of explicit caching is
+  not counted.
+- Schema v2 rows name the cloud providers, v3 adds the job columns and Higgsfield's rows, and v4 the cached
+  token counts; rows from before v4 have the flat cost. An older build fails whole page queries on a backend
+  or a format it does not know (`rows.rs` parses both strictly), so the database file must not be shared with
+  or downgraded to one from before v3. A v3 build names its columns and works on a v4 file.
 - A Higgsfield job is followed only through the status reads that pass by. A client that takes a webhook,
   polls Higgsfield directly (the Python SDK's by-id helpers do, whatever base URL it was given) or stops
   early leaves the row at the last status seen with its estimate as its cost, and retention clears
