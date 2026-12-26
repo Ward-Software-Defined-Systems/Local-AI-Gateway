@@ -4,12 +4,17 @@
 # (`claude-opus-5-6-20260101` → claude-opus-5-6, `gemini-3.1-pro-preview` → gemini-3-1-pro). A new version
 # needs a row of its own: without one it takes the rate of an older model whose key prefixes it (a
 # `claude-fable-5-2` with no row would be priced as claude-fable-5), or has no price when none does.
-# List prices from the providers' public pricing pages, updated 2026-12-26: the standard tier at flat rates,
-# with no cache, batch or long-context rates. A cache read costs a tenth of the input rate or less on the
-# current models, so the figure is well above the bill of a client that caches its prompts; it is below it
-# for an uncached prompt past a long-context threshold (Claude Haiku 5.5 100K tokens, Gemini 3.1 Pro 200K,
-# OpenAI's models from GPT-5.4 on 272K). The Gemini 3.6 / 3.8 Flash models and the 3.8 speech models are
-# listed at the rate that starts on 2027-01-01; until then they cost half of it.
+# List prices from the providers' public pricing pages, updated 2026-12-26: the standard tier, with no batch,
+# priority or long-context rates, so the cost is below the bill for a prompt past a long-context threshold
+# (Claude Haiku 5.5 100K tokens, Gemini 3.1 Pro 200K, OpenAI's models from GPT-5.4 on 272K). The Gemini 3.6 /
+# 3.8 Flash models and the 3.8 speech models are listed at the rate that starts on 2027-01-01; until then
+# they cost half of it.
+# `cache_per_mtok_usd` prices the prompt tokens the provider's cache took part in: `read` for those that came
+# from it, `write` for those written to it for the shorter lifetime (Anthropic 5 minutes, OpenAI 30 minutes),
+# `write_long` for the longer one (1 hour, 12 hours). They are whole rates, not surcharges on the input rate.
+# A `read` or `write` left out is the input rate, as where a provider does not charge for a write; a
+# `write_long` left out is the `write` rate. Only the real cost of cloud requests uses them: the hypothetical
+# cost of local traffic is flat.
 # Google answers some retired ids with a newer model at that model's rate, and their rows carry it: Gemini 4
 # Argon is served by Carbon, 3.7 Flash and 2.5 Pro by 3.8 Flash, 3.5 Flash by 3.6 Flash, 2.5 Flash by 3.5
 # Flash-Lite. A model that has left the pages for good keeps its last published rate.
@@ -17,103 +22,127 @@
 # Higgsfield has no rows here: it bills by the generation, not by the token, and publishes no price list.
 # The cost of a Higgsfield request is what its own estimate endpoint says that request costs (README >
 # Higgsfield, `[backends.higgsfield] estimate_cost`).
-# Override in the user config file (location in README > Files), e.g. to use
-# Gemini's rate for prompts over 200K tokens:
+# Override in the user config file (location in README > Files); an override replaces the whole row, its
+# cache rates included. E.g. to use Gemini's rate for prompts over 200K tokens:
 #   [pricing.providers.google.models.gemini-3-1-pro]
 #   input_per_mtok_usd  = 4.00
 #   output_per_mtok_usd = 18.00
+#   cache_per_mtok_usd  = { read = 0.40 }
 
 [providers.anthropic.models.claude-fable-5-2]
 input_per_mtok_usd  = 8.00
 output_per_mtok_usd = 40.00
+cache_per_mtok_usd  = { read = 0.20, write = 10.00, write_long = 16.00 }
 
 [providers.anthropic.models.claude-fable-5-1]
 input_per_mtok_usd  = 10.00
 output_per_mtok_usd = 50.00
+cache_per_mtok_usd  = { read = 0.25, write = 12.50, write_long = 20.00 }
 
 [providers.anthropic.models.claude-fable-5]
 input_per_mtok_usd  = 10.00
 output_per_mtok_usd = 50.00
+cache_per_mtok_usd  = { read = 1.00, write = 12.50, write_long = 20.00 }
 
 [providers.anthropic.models.claude-mythos-5-2]
 input_per_mtok_usd  = 8.00
 output_per_mtok_usd = 40.00
+cache_per_mtok_usd  = { read = 0.20, write = 10.00, write_long = 16.00 }
 
 [providers.anthropic.models.claude-mythos-5-1]
 input_per_mtok_usd  = 10.00
 output_per_mtok_usd = 50.00
+cache_per_mtok_usd  = { read = 0.25, write = 12.50, write_long = 20.00 }
 
 [providers.anthropic.models.claude-mythos-5]
 input_per_mtok_usd  = 10.00
 output_per_mtok_usd = 50.00
+cache_per_mtok_usd  = { read = 1.00, write = 12.50, write_long = 20.00 }
 
 [providers.anthropic.models.claude-opus-5-6]
 input_per_mtok_usd  = 4.00
 output_per_mtok_usd = 20.00
+cache_per_mtok_usd  = { read = 0.20, write = 5.00, write_long = 8.00 }
 
 [providers.anthropic.models.claude-opus-5-5]
 input_per_mtok_usd  = 4.00
 output_per_mtok_usd = 20.00
+cache_per_mtok_usd  = { read = 0.20, write = 5.00, write_long = 8.00 }
 
 [providers.anthropic.models.claude-opus-5]
 input_per_mtok_usd  = 5.00
 output_per_mtok_usd = 25.00
+cache_per_mtok_usd  = { read = 0.50, write = 6.25, write_long = 10.00 }
 
 [providers.anthropic.models.claude-opus-4-8]
 input_per_mtok_usd  = 5.00
 output_per_mtok_usd = 25.00
+cache_per_mtok_usd  = { read = 0.50, write = 6.25, write_long = 10.00 }
 
 [providers.anthropic.models.claude-opus-4-7]
 input_per_mtok_usd  = 5.00
 output_per_mtok_usd = 25.00
+cache_per_mtok_usd  = { read = 0.50, write = 6.25, write_long = 10.00 }
 
 [providers.anthropic.models.claude-opus-4-6]
 input_per_mtok_usd  = 5.00
 output_per_mtok_usd = 25.00
+cache_per_mtok_usd  = { read = 0.50, write = 6.25, write_long = 10.00 }
 
 [providers.anthropic.models.claude-opus-4-5]
 input_per_mtok_usd  = 5.00
 output_per_mtok_usd = 25.00
+cache_per_mtok_usd  = { read = 0.50, write = 6.25, write_long = 10.00 }
 
 [providers.anthropic.models.claude-opus-4-1]
 input_per_mtok_usd  = 15.00
 output_per_mtok_usd = 75.00
+cache_per_mtok_usd  = { read = 1.50, write = 18.75, write_long = 30.00 }
 
 [providers.anthropic.models.claude-opus-4]
 input_per_mtok_usd  = 15.00
 output_per_mtok_usd = 75.00
+cache_per_mtok_usd  = { read = 1.50, write = 18.75, write_long = 30.00 }
 
 [providers.anthropic.models.claude-sonnet-5-6]
 input_per_mtok_usd  = 2.00
 output_per_mtok_usd = 10.00
+cache_per_mtok_usd  = { read = 0.10, write = 2.50, write_long = 4.00 }
 
 [providers.anthropic.models.claude-sonnet-5-5]
 input_per_mtok_usd  = 2.00
 output_per_mtok_usd = 10.00
+cache_per_mtok_usd  = { read = 0.10, write = 2.50, write_long = 4.00 }
 
 [providers.anthropic.models.claude-sonnet-5]
 input_per_mtok_usd  = 2.00
 output_per_mtok_usd = 10.00
+cache_per_mtok_usd  = { read = 0.20, write = 2.50, write_long = 4.00 }
 
 [providers.anthropic.models.claude-sonnet-4-6]
 input_per_mtok_usd  = 3.00
 output_per_mtok_usd = 15.00
+cache_per_mtok_usd  = { read = 0.30, write = 3.75, write_long = 6.00 }
 
 [providers.anthropic.models.claude-sonnet-4-5]
 input_per_mtok_usd  = 3.00
 output_per_mtok_usd = 15.00
+cache_per_mtok_usd  = { read = 0.30, write = 3.75, write_long = 6.00 }
 
 [providers.anthropic.models.claude-sonnet-4]
 input_per_mtok_usd  = 3.00
 output_per_mtok_usd = 15.00
+cache_per_mtok_usd  = { read = 0.30, write = 3.75, write_long = 6.00 }
 
 [providers.anthropic.models.claude-haiku-5-5]
 input_per_mtok_usd  = 0.10
 output_per_mtok_usd = 0.50
+cache_per_mtok_usd  = { read = 0.01, write = 0.125, write_long = 0.20 }
 
 [providers.anthropic.models.claude-haiku-4-5]
 input_per_mtok_usd  = 1.00
 output_per_mtok_usd = 5.00
+cache_per_mtok_usd  = { read = 0.10, write = 1.25, write_long = 2.00 }
 
 [providers.anthropic.models.claude-haiku-3-5]
 input_per_mtok_usd  = 0.80
@@ -122,66 +151,82 @@ output_per_mtok_usd = 4.00
 [providers.google.models.gemini-4-carbon]
 input_per_mtok_usd  = 4.00
 output_per_mtok_usd = 20.00
+cache_per_mtok_usd  = { read = 0.20 }
 
 [providers.google.models.gemini-4-neon]
 input_per_mtok_usd  = 3.00
 output_per_mtok_usd = 15.00
+cache_per_mtok_usd  = { read = 0.15 }
 
 [providers.google.models.gemini-4-hydrogen]
 input_per_mtok_usd  = 1.50
 output_per_mtok_usd = 7.50
+cache_per_mtok_usd  = { read = 0.075 }
 
 [providers.google.models.gemini-helium]
 input_per_mtok_usd  = 1.50
 output_per_mtok_usd = 7.50
+cache_per_mtok_usd  = { read = 0.075 }
 
 [providers.google.models.gemini-4-argon]
 input_per_mtok_usd  = 4.00
 output_per_mtok_usd = 20.00
+cache_per_mtok_usd  = { read = 0.20 }
 
 [providers.google.models.gemini-3-8-flash]
 input_per_mtok_usd  = 1.50
 output_per_mtok_usd = 7.50
+cache_per_mtok_usd  = { read = 0.15 }
 
 [providers.google.models.gemini-3-7-flash]
 input_per_mtok_usd  = 1.50
 output_per_mtok_usd = 7.50
+cache_per_mtok_usd  = { read = 0.15 }
 
 [providers.google.models.gemini-3-6-flash]
 input_per_mtok_usd  = 1.50
 output_per_mtok_usd = 7.50
+cache_per_mtok_usd  = { read = 0.15 }
 
 [providers.google.models.gemini-3-5-flash]
 input_per_mtok_usd  = 1.50
 output_per_mtok_usd = 7.50
+cache_per_mtok_usd  = { read = 0.15 }
 
 [providers.google.models.gemini-3-5-flash-lite]
 input_per_mtok_usd  = 0.30
 output_per_mtok_usd = 2.50
+cache_per_mtok_usd  = { read = 0.03 }
 
 [providers.google.models.gemini-3-1-pro]
 input_per_mtok_usd  = 2.00
 output_per_mtok_usd = 12.00
+cache_per_mtok_usd  = { read = 0.20 }
 
 [providers.google.models.gemini-3-1-flash-lite]
 input_per_mtok_usd  = 0.25
 output_per_mtok_usd = 1.50
+cache_per_mtok_usd  = { read = 0.025 }
 
 [providers.google.models.gemini-3-flash]
 input_per_mtok_usd  = 0.50
 output_per_mtok_usd = 3.00
+cache_per_mtok_usd  = { read = 0.05 }
 
 [providers.google.models.gemini-2-5-pro]
 input_per_mtok_usd  = 1.50
 output_per_mtok_usd = 7.50
+cache_per_mtok_usd  = { read = 0.15 }
 
 [providers.google.models.gemini-2-5-flash]
 input_per_mtok_usd  = 0.30
 output_per_mtok_usd = 2.50
+cache_per_mtok_usd  = { read = 0.03 }
 
 [providers.google.models.gemini-2-5-flash-lite]
 input_per_mtok_usd  = 0.10
 output_per_mtok_usd = 0.40
+cache_per_mtok_usd  = { read = 0.01 }
 
 # Image models bill their images as output tokens at a rate of their own (text output is cheaper); the rows
 # carry the image rate, so an image answer is priced right and a text answer from them is an upper bound.
@@ -242,50 +287,62 @@ output_per_mtok_usd = 0.00
 [providers.openai.models.gpt-6-3-astra]
 input_per_mtok_usd  = 8.00
 output_per_mtok_usd = 40.00
+cache_per_mtok_usd  = { read = 0.40, write = 10.00, write_long = 20.00 }
 
 [providers.openai.models.gpt-6-2-astra]
 input_per_mtok_usd  = 8.00
 output_per_mtok_usd = 40.00
+cache_per_mtok_usd  = { read = 0.40, write = 10.00, write_long = 20.00 }
 
 [providers.openai.models.gpt-6-astra]
 input_per_mtok_usd  = 10.00
 output_per_mtok_usd = 50.00
+cache_per_mtok_usd  = { read = 1.00, write = 12.50, write_long = 25.00 }
 
 [providers.openai.models.gpt-6-2-sol]
 input_per_mtok_usd  = 2.00
 output_per_mtok_usd = 10.00
+cache_per_mtok_usd  = { read = 0.10, write = 2.50, write_long = 5.00 }
 
 [providers.openai.models.gpt-6-1-sol]
 input_per_mtok_usd  = 2.00
 output_per_mtok_usd = 10.00
+cache_per_mtok_usd  = { read = 0.10, write = 2.50, write_long = 5.00 }
 
 [providers.openai.models.gpt-6-sol]
 input_per_mtok_usd  = 2.00
 output_per_mtok_usd = 10.00
+cache_per_mtok_usd  = { read = 0.20, write = 2.50, write_long = 5.00 }
 
 [providers.openai.models.gpt-6-1-terra]
 input_per_mtok_usd  = 1.00
 output_per_mtok_usd = 5.00
+cache_per_mtok_usd  = { read = 0.05, write = 1.25, write_long = 2.50 }
 
 [providers.openai.models.gpt-6-luna]
 input_per_mtok_usd  = 0.10
 output_per_mtok_usd = 0.50
+cache_per_mtok_usd  = { read = 0.01, write = 0.125, write_long = 0.25 }
 
 [providers.openai.models.gpt-5-6-sol]
 input_per_mtok_usd  = 5.00
 output_per_mtok_usd = 30.00
+cache_per_mtok_usd  = { read = 0.50, write = 6.25, write_long = 12.50 }
 
 [providers.openai.models.gpt-5-6-terra]
 input_per_mtok_usd  = 2.00
 output_per_mtok_usd = 12.00
+cache_per_mtok_usd  = { read = 0.20, write = 2.50, write_long = 5.00 }
 
 [providers.openai.models.gpt-5-6-luna]
 input_per_mtok_usd  = 0.20
 output_per_mtok_usd = 1.20
+cache_per_mtok_usd  = { read = 0.02, write = 0.25, write_long = 0.50 }
 
 [providers.openai.models.gpt-5-5]
 input_per_mtok_usd  = 5.00
 output_per_mtok_usd = 30.00
+cache_per_mtok_usd  = { read = 0.50 }
 
 [providers.openai.models.gpt-5-5-pro]
 input_per_mtok_usd  = 30.00
@@ -294,6 +351,7 @@ output_per_mtok_usd = 180.00
 [providers.openai.models.gpt-5-4]
 input_per_mtok_usd  = 2.50
 output_per_mtok_usd = 15.00
+cache_per_mtok_usd  = { read = 0.25 }
 
 [providers.openai.models.gpt-5-4-pro]
 input_per_mtok_usd  = 30.00
@@ -302,18 +360,22 @@ output_per_mtok_usd = 180.00
 [providers.openai.models.gpt-5-4-mini]
 input_per_mtok_usd  = 0.75
 output_per_mtok_usd = 4.50
+cache_per_mtok_usd  = { read = 0.075 }
 
 [providers.openai.models.gpt-5-4-nano]
 input_per_mtok_usd  = 0.20
 output_per_mtok_usd = 1.25
+cache_per_mtok_usd  = { read = 0.02 }
 
 [providers.openai.models.gpt-5-3-codex]
 input_per_mtok_usd  = 1.75
 output_per_mtok_usd = 14.00
+cache_per_mtok_usd  = { read = 0.175 }
 
 [providers.openai.models.gpt-5-2]
 input_per_mtok_usd  = 1.75
 output_per_mtok_usd = 14.00
+cache_per_mtok_usd  = { read = 0.175 }
 
 [providers.openai.models.gpt-5-2-pro]
 input_per_mtok_usd  = 21.00
@@ -322,10 +384,12 @@ output_per_mtok_usd = 168.00
 [providers.openai.models.gpt-5-1]
 input_per_mtok_usd  = 1.25
 output_per_mtok_usd = 10.00
+cache_per_mtok_usd  = { read = 0.125 }
 
 [providers.openai.models.gpt-5]
 input_per_mtok_usd  = 1.25
 output_per_mtok_usd = 10.00
+cache_per_mtok_usd  = { read = 0.125 }
 
 [providers.openai.models.gpt-5-mini]
 input_per_mtok_usd  = 0.25
@@ -342,10 +406,12 @@ output_per_mtok_usd = 120.00
 [providers.openai.models.gpt-4-1]
 input_per_mtok_usd  = 2.00
 output_per_mtok_usd = 8.00
+cache_per_mtok_usd  = { read = 0.50 }
 
 [providers.openai.models.gpt-4-1-mini]
 input_per_mtok_usd  = 0.40
 output_per_mtok_usd = 1.60
+cache_per_mtok_usd  = { read = 0.10 }
 
 [providers.openai.models.gpt-4-1-nano]
 input_per_mtok_usd  = 0.10
@@ -354,10 +420,12 @@ output_per_mtok_usd = 0.40
 [providers.openai.models.gpt-4o]
 input_per_mtok_usd  = 2.50
 output_per_mtok_usd = 10.00
+cache_per_mtok_usd  = { read = 1.25 }
 
 [providers.openai.models.gpt-4o-mini]
 input_per_mtok_usd  = 0.15
 output_per_mtok_usd = 0.60
+cache_per_mtok_usd  = { read = 0.075 }
 
 [providers.openai.models.o1]
 input_per_mtok_usd  = 15.00
@@ -386,31 +454,54 @@ output_per_mtok_usd = 4.40
 [providers.openai.models.chat-latest]
 input_per_mtok_usd  = 5.00
 output_per_mtok_usd = 30.00
+cache_per_mtok_usd  = { read = 0.50 }
+
+# Variants that list no rate for a cache write; the base model's row has one.
+[providers.openai.models.gpt-6-astra-law]
+input_per_mtok_usd  = 10.00
+output_per_mtok_usd = 50.00
+cache_per_mtok_usd  = { read = 1.00 }
+
+[providers.openai.models.gpt-6-astra-healthcare]
+input_per_mtok_usd  = 10.00
+output_per_mtok_usd = 50.00
+cache_per_mtok_usd  = { read = 1.00 }
+
+[providers.openai.models.gpt-6-1-sol-healthcare]
+input_per_mtok_usd  = 2.00
+output_per_mtok_usd = 10.00
+cache_per_mtok_usd  = { read = 0.10 }
 
 # OpenAI's trusted-access models. The gpt-5 ones would inherit gpt-5's or gpt-5-5's rate, a fraction of theirs.
 [providers.openai.models.gpt-6-2-cyber]
 input_per_mtok_usd  = 40.00
 output_per_mtok_usd = 200.00
+cache_per_mtok_usd  = { read = 2.00, write = 50.00, write_long = 100.00 }
 
 [providers.openai.models.gpt-6-cyber]
 input_per_mtok_usd  = 20.00
 output_per_mtok_usd = 100.00
+cache_per_mtok_usd  = { read = 2.00, write = 25.00, write_long = 50.00 }
 
 [providers.openai.models.gpt-5-6-cyber]
 input_per_mtok_usd  = 12.50
 output_per_mtok_usd = 75.00
+cache_per_mtok_usd  = { read = 1.25, write = 15.625, write_long = 31.25 }
 
 [providers.openai.models.gpt-5-5-cyber]
 input_per_mtok_usd  = 12.50
 output_per_mtok_usd = 75.00
+cache_per_mtok_usd  = { read = 1.25 }
 
 [providers.openai.models.gpt-6-rosalind]
 input_per_mtok_usd  = 10.00
 output_per_mtok_usd = 50.00
+cache_per_mtok_usd  = { read = 1.00, write = 12.50, write_long = 25.00 }
 
 [providers.openai.models.gpt-rosalind]
 input_per_mtok_usd  = 5.00
 output_per_mtok_usd = 25.00
+cache_per_mtok_usd  = { read = 0.50 }
 
 [providers.openai.models.text-embedding-3-small]
 input_per_mtok_usd  = 0.02

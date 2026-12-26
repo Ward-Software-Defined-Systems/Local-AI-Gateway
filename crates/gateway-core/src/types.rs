@@ -613,6 +613,22 @@ impl FromStr for Direction {
     }
 }
 
+/// The part a provider's prompt cache took in a prompt, as the answer's usage reports it. The counts are
+/// part of the prompt count, not beside it, and one the answer did not give is `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheTokens {
+    /// Read from the cache.
+    #[serde(rename = "cache_read_tokens", default)]
+    pub read: Option<u64>,
+    /// Written to it, for either lifetime.
+    #[serde(rename = "cache_write_tokens", default)]
+    pub write: Option<u64>,
+    /// The part of `write` kept for the longer of the provider's two lifetimes, at a higher rate:
+    /// Anthropic's 1 hour, OpenAI's 12 hours.
+    #[serde(rename = "cache_write_long_tokens", default)]
+    pub write_long: Option<u64>,
+}
+
 /// One proxied request, written once when it completes. Metadata lives here; bodies are separate rows
 /// with their own retention. Token counts and timings are `None` when the format did not provide them,
 /// and flagged `estimated` when they were inferred (chunk counts, the gateway's wall clock).

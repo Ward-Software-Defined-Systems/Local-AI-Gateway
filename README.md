@@ -195,7 +195,7 @@ The status bar shows backend reachability and versions, the live-socket state, u
 | `[capture]` | `max_body_bytes`, `retention_days`, `passthrough_retention_hours`, `hardware_raw_retention_hours`, `max_buffered_request_bytes` | live |
 | `[dlp]`, `[dlp.cloud]`, `[dlp.rules.<id>]`, `[dlp.backends.<name>]`, `[[dlp.custom_rules]]`, `[[dlp.allowlist]]` | see below | live |
 | `[alerts]`, `[alerts.desktop_notification]`, `[alerts.webhook]` | `throttle_secs`; `enabled`, `min_severity`; `url`, `headers` or `headers_file`, `timeout_secs` | live |
-| `[pricing.providers.<p>.models.<key>]` | `input_per_mtok_usd`, `output_per_mtok_usd` | live |
+| `[pricing.providers.<p>.models.<key>]` | `input_per_mtok_usd`, `output_per_mtok_usd`, `cache_per_mtok_usd` (`read`, `write`, `write_long`) | live |
 | `[hardware]` | `enabled`, `sample_interval_secs`, `gpu_source`, `powermetrics` | restart |
 | `[log]` | `level`, `max_files` | restart |
 

@@ -193,10 +193,12 @@ enabled = false
 min_severity = "high"
 timeout_secs = 5
 
-# Frontier price overrides use the shape of pricing.toml:
+# Price overrides use the shape of pricing.toml and replace the whole row. Without cache rates, the prompt
+# tokens a provider's cache took part in cost what input does:
 # [pricing.providers.google.models.gemini-3-1-pro]
 # input_per_mtok_usd = 4.00
 # output_per_mtok_usd = 18.00
+# cache_per_mtok_usd = { read = 0.40 }   # also write and write_long, where the provider charges for them
 
 [hardware]
 enabled = true
